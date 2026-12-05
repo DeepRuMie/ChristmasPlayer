@@ -1,4 +1,4 @@
-# 파일명: analysis_pipeline_probe.py
+# 파일명: analysis_pipeline.py
 # 기능: 기존 Librosa 분석, GPU 음악 구조 분석, 재생 구간 산출 통합
 # 서버 및 독립 실행에서 공통 사용하며 원본 음원은 수정하지 않음
 import argparse
@@ -12,10 +12,10 @@ from tempfile import TemporaryDirectory
 # 서버에서 패키지로 불러오는 경우와 직접 실행하는 경우 모두 지원
 if __package__:
     from .audio_analyzer import analyze_audio
-    from .playback_mode_probe import build_playback_modes
+    from .playback_mode import build_playback_modes
 else:
     from audio_analyzer import analyze_audio
-    from playback_mode_probe import build_playback_modes
+    from playback_mode import build_playback_modes
 
 PROJECT_DIR = Path(__file__).resolve().parent.parent
 AI_PYTHON = PROJECT_DIR / '.venv_structure' / 'Scripts' / 'python.exe'

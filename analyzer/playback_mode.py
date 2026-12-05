@@ -1,4 +1,4 @@
-# 파일명: playback_mode_probe.py
+# 파일명: playback_mode.py
 # 기능: AI 음악 구조 분석 JSON으로 A/B/C 재생 구간 후보 산출
 # 기존 서버, 원본 음원 및 운영 JSON을 수정하지 않는 독립 실험 모듈
 from pathlib import Path

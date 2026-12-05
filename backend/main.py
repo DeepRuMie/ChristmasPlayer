@@ -7,16 +7,24 @@
 import json
 import re
 import threading
+import tempfile
 
 from datetime import datetime
 from pathlib import Path
 from urllib.parse import urlparse
 
-from fastapi import FastAPI, HTTPException, Response
+from fastapi import FastAPI, HTTPException, Request, Response
 from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field
+from starlette.concurrency import run_in_threadpool
 
-from analyzer.analysis_pipeline_probe import analyze_integrated
+from backend.audio_importer import AudioImportError, MAX_AUDIO_BYTES, publish_mp3
+from backend.audio_downloader import (
+    AudioDownloadError, AudioDownloadTimeout, UnsupportedAudioSource,
+    download_mp3, validate_download_source, download_method
+)
+
+from analyzer.analysis_pipeline import analyze_integrated
 
 
 # ============================================================
@@ -49,7 +57,7 @@ analysis_lock = threading.Lock()
 app = FastAPI(
     title="Christmas Player API",
     description="크리스마스 플레이어 서버",
-    version="1.5.0"
+    version="1.6.0"
 )
 
 
@@ -443,11 +451,181 @@ async def prepare_music_request(request_id: str):
 
 
 # ============================================================
+# MP3 수신 및 자동 분석 API
+# ============================================================
+
+@app.post(
+    "/api/requests/{request_id}/import",
+    openapi_extra={"requestBody": {"required": True, "content": {
+        "audio/mpeg": {"schema": {"type": "string", "format": "binary"}},
+        "application/octet-stream": {"schema": {"type": "string", "format": "binary"}}
+    }}}
+)
+async def import_music_request(request_id: str, request: Request):
+    # 이미 확보한 MP3를 수신하며 URL 다운로드 또는 변환은 수행하지 않음
+    content_type = request.headers.get("content-type", "").split(";", 1)[0].strip().lower()
+    if content_type not in ("audio/mpeg", "application/octet-stream"):
+        raise HTTPException(status_code=415, detail="MP3 바이너리 데이터를 전달하세요.")
+    length = request.headers.get("content-length")
+    if length is not None:
+        try:
+            declared_bytes = int(length)
+        except ValueError:
+            raise HTTPException(status_code=400, detail="Content-Length가 올바르지 않습니다.")
+        if declared_bytes <= 0:
+            raise HTTPException(status_code=400, detail="음원 파일이 비어 있습니다.")
+        if declared_bytes > MAX_AUDIO_BYTES:
+            raise HTTPException(status_code=413, detail="음원 파일은 최대 100 MiB까지 허용합니다.")
+
+    # 기존 준비 기능으로 ID 예약 및 최종 파일명 생성
+    await prepare_music_request(request_id)
+    partial = None
+    with data_lock:
+        requests_data = load_json(REQUESTS_JSON_PATH, "requests")
+        songs_data = load_json(SONGS_JSON_PATH, "songs")
+        target = get_target_request(requests_data, request_id)
+        if target.get("status") != "waiting_audio":
+            raise HTTPException(status_code=409, detail="현재 상태에서는 음원을 수신할 수 없습니다.")
+        _, _, destination = get_reserved_audio(target, requests_data, songs_data)
+        if destination.exists():
+            raise HTTPException(status_code=409, detail="예약 음원이 이미 있습니다. 기존 분석 API를 이용하세요.")
+        # 수신 및 검증 중에 다른 API에서 분석하거나 삭제하지 못하도록 상태 변경
+        target["status"] = "importing"
+        save_json(REQUESTS_JSON_PATH, requests_data)
+
+    try:
+        # 최종 파일과 동일한 폴더에 임시 파일을 만들고 수신 크기를 제한
+        with tempfile.NamedTemporaryFile(mode="wb", prefix=f".{request_id}_", suffix=".part",
+                                         dir=AUDIO_DIR, delete=False) as file:
+            partial = Path(file.name)
+            received_bytes = 0
+            async for chunk in request.stream():
+                received_bytes += len(chunk)
+                if received_bytes > MAX_AUDIO_BYTES:
+                    raise HTTPException(status_code=413, detail="음원 파일은 최대 100 MiB까지 허용합니다.")
+                file.write(chunk)
+        if received_bytes == 0:
+            raise HTTPException(status_code=400, detail="음원 파일이 비어 있습니다.")
+        if length is not None and received_bytes != declared_bytes:
+            raise HTTPException(status_code=400, detail="수신한 음원 용량이 일치하지 않습니다.")
+
+        # 전체 디코딩 검사 후 기존 파일을 덮어쓰지 않고 최종 저장
+        metadata = await run_in_threadpool(publish_mp3, partial, destination)
+        partial.unlink()
+        partial = None
+
+        # 수신과 저장이 완료되면 동일한 요청으로 기존 AI 분석 및 등록 실행
+        result = await run_in_threadpool(analyze_reserved_music, request_id, True)
+        result["import"] = metadata
+        return result
+
+    except AudioImportError as error:
+        raise HTTPException(status_code=422, detail=str(error)) from error
+    except FileExistsError as error:
+        raise HTTPException(status_code=409, detail="예약 음원이 이미 존재합니다. 덮어쓰지 않았습니다.") from error
+    except OSError as error:
+        raise HTTPException(status_code=500, detail=f"음원 수신 또는 저장 실패: {error}") from error
+    finally:
+        # 실패 시 임시 파일을 제거하며 이미 검증된 최종 MP3와 예약 ID는 유지
+        try:
+            if partial is not None:
+                partial.unlink(missing_ok=True)
+        finally:
+            with data_lock:
+                requests_data = load_json(REQUESTS_JSON_PATH, "requests")
+                target = next((item for item in requests_data["requests"]
+                               if item.get("request_id") == request_id), None)
+                if target is not None and target.get("status") == "importing":
+                    target["status"] = "waiting_audio"
+                    save_json(REQUESTS_JSON_PATH, requests_data)
+
+
+# ============================================================
+# 외부 및 로컬 음원 다운로드 및 자동 분석 API
+# ============================================================
+
+@app.post("/api/requests/{request_id}/download")
+async def download_music_request(request_id: str):
+    # 요청에 저장된 주소가 지원되는 음원 주소인지 먼저 확인
+    with data_lock:
+        requests_data = load_json(REQUESTS_JSON_PATH, "requests")
+        target = get_target_request(requests_data, request_id)
+        source_url = target.get("source_url")
+        if target.get("status") not in ("received", "waiting_audio") or target.get("song_id") is not None:
+            raise HTTPException(status_code=409, detail="현재 상태에서는 음원을 다운로드할 수 없습니다.")
+    try:
+        validate_download_source(source_url)
+    except UnsupportedAudioSource as error:
+        raise HTTPException(status_code=422, detail=str(error)) from error
+
+    # 기존 준비 기능으로 곡 ID 및 최종 파일명 예약
+    await prepare_music_request(request_id)
+    partial = None
+    with data_lock:
+        requests_data = load_json(REQUESTS_JSON_PATH, "requests")
+        songs_data = load_json(SONGS_JSON_PATH, "songs")
+        target = get_target_request(requests_data, request_id)
+        if target.get("status") != "waiting_audio" or target.get("source_url") != source_url:
+            raise HTTPException(status_code=409, detail="현재 상태에서는 음원을 다운로드할 수 없습니다.")
+        _, _, destination = get_reserved_audio(target, requests_data, songs_data)
+        if destination.exists():
+            raise HTTPException(status_code=409, detail="예약 음원이 이미 있습니다. 기존 분석 API를 이용하세요.")
+        # 기존 수신 중 상태를 사용하여 다른 처리와의 충돌 방지
+        target["status"] = "importing"
+        save_json(REQUESTS_JSON_PATH, requests_data)
+
+    try:
+        # 다운로드와 기존 검증 및 저장 기능을 같은 임시 경로로 연결
+        with tempfile.NamedTemporaryFile(mode="wb", prefix=f".{request_id}_", suffix=".part",
+                                         dir=AUDIO_DIR, delete=False) as file:
+            partial = Path(file.name)
+        await run_in_threadpool(download_mp3, source_url, partial)
+        metadata = await run_in_threadpool(publish_mp3, partial, destination)
+        partial.unlink()
+        partial = None
+
+        # 기존 수신 API와 동일한 AI 분석 및 등록 함수 사용
+        result = await run_in_threadpool(analyze_reserved_music, request_id, True)
+        result["download"] = {"method": download_method(source_url), "source_url": source_url}
+        result["import"] = metadata
+        return result
+
+    except AudioDownloadTimeout as error:
+        raise HTTPException(status_code=504, detail=str(error)) from error
+    except AudioDownloadError as error:
+        raise HTTPException(status_code=502, detail=str(error)) from error
+    except AudioImportError as error:
+        raise HTTPException(status_code=422, detail=str(error)) from error
+    except FileExistsError as error:
+        raise HTTPException(status_code=409, detail="예약 음원이 이미 존재합니다. 덮어쓰지 않았습니다.") from error
+    except OSError as error:
+        raise HTTPException(status_code=500, detail=f"음원 다운로드 또는 저장 실패: {error}") from error
+    finally:
+        # 실패해도 예약 ID를 유지하고 임시 파일만 정리
+        try:
+            if partial is not None:
+                partial.unlink(missing_ok=True)
+        finally:
+            with data_lock:
+                requests_data = load_json(REQUESTS_JSON_PATH, "requests")
+                target = next((item for item in requests_data["requests"]
+                               if item.get("request_id") == request_id), None)
+                if target is not None and target.get("status") == "importing":
+                    target["status"] = "waiting_audio"
+                    save_json(REQUESTS_JSON_PATH, requests_data)
+
+
+# ============================================================
 # 음원 분석 및 등록 API
 # ============================================================
 
 @app.post("/api/requests/{request_id}/analyze")
 def analyze_music_request(request_id: str):
+    # 기존 수동 분석 API는 동일한 분석 및 등록 함수를 호출
+    return analyze_reserved_music(request_id)
+
+
+def analyze_reserved_music(request_id: str, from_import: bool = False):
     # 동기 분석은 FastAPI의 작업 스레드에서 실행하여 다른 API의 응답을 유지
     # 요청 데이터와 음원 데이터 읽기
     with data_lock:
@@ -471,7 +649,8 @@ def analyze_music_request(request_id: str):
             )
 
         # 허용된 요청 상태인지 확인
-        if target_request.get("status") not in ("received", "waiting_audio"):
+        allowed_statuses = ("importing",) if from_import else ("received", "waiting_audio")
+        if target_request.get("status") not in allowed_statuses:
             raise HTTPException(
                 status_code=409,
                 detail="현재 상태에서는 음원 분석을 시작할 수 없습니다."
