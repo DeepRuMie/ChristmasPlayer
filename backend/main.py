@@ -1,18 +1,274 @@
 # ============================================================
 # 파일명    : main.py
-# 기능      : 크리스마스 플레이어 백엔드 서버의 진입점
-#             FastAPI 애플리케이션 생성 및 전체 API 라우터 등록
-# 수정일시  : 2026-12-03
+# 기능      : 크리스마스 플레이어 백엔드 서버 및 음원 등록·분석·조회·재생·삭제 관리
+# 수정일시  : 2026-12-05
 # ============================================================
-from fastapi import FastAPI
 
+import json
+import re
+import shutil
+import threading
+
+from datetime import datetime
+from pathlib import Path
+from urllib.parse import urlparse
+
+from fastapi import FastAPI, HTTPException, Response
+from fastapi.responses import FileResponse
+from pydantic import BaseModel, Field
+
+from analyzer.analysis_pipeline_probe import analyze_integrated
+
+
+# ============================================================
+# 경로 및 기본 설정
+# ============================================================
+
+# 프로젝트 루트 경로
+PROJECT_DIR = Path(__file__).resolve().parent.parent
+
+# JSON 데이터 파일 경로
+REQUESTS_JSON_PATH = PROJECT_DIR / "data" / "requests.json"
+SONGS_JSON_PATH = PROJECT_DIR / "data" / "songs.json"
+PLAYLISTS_JSON_PATH = PROJECT_DIR / "data" / "playlists.json"
+ID_COUNTERS_JSON_PATH = PROJECT_DIR / "data" / "id_counters.json"
+
+# 음원 저장 경로
+ORIGINAL_AUDIO_DIR = PROJECT_DIR / "audio" / "original"
+ANALYZED_AUDIO_DIR = PROJECT_DIR / "audio" / "analyzed"
+
+# JSON 및 음원 처리 동시 접근 방지용 잠금
+data_lock = threading.Lock()
+
+# 여러 음원이 동시에 GPU 분석을 실행하지 않도록 분석 전용 잠금 사용
+analysis_lock = threading.Lock()
+
+
+# ============================================================
 # FastAPI 애플리케이션 생성
+# ============================================================
+
 app = FastAPI(
     title="Christmas Player API",
     description="크리스마스 플레이어 서버",
-    version="1.0.0"
+    version="1.4.0"
 )
 
+
+# ============================================================
+# 요청 데이터 모델
+# ============================================================
+
+class MusicRequest(BaseModel):
+    # 곡 제목: 필수 입력
+    title: str = Field(min_length=1, max_length=200)
+
+    # 가수명: 선택 입력
+    artist: str = Field(default="", max_length=200)
+
+    # 음원 원본 주소: 필수 입력
+    source_url: str = Field(min_length=1, max_length=2048)
+
+
+# ============================================================
+# 공통 JSON 파일 관리 함수
+# ============================================================
+
+def load_json(path: Path, key: str):
+    # JSON 파일 존재 여부 확인
+    if not path.exists():
+        raise HTTPException(
+            status_code=500,
+            detail=f"{path.name} 파일을 찾을 수 없습니다."
+        )
+
+    try:
+        # UTF-8 인코딩으로 JSON 읽기
+        with open(path, "r", encoding="utf-8") as file:
+            data = json.load(file)
+
+        # JSON 최상위 구조 확인
+        if (
+            not isinstance(data, dict)
+            or data.get("version") != 1
+            or not isinstance(data.get(key), list)
+        ):
+            raise ValueError("JSON 최상위 구조가 올바르지 않습니다.")
+
+        return data
+
+    except (json.JSONDecodeError, ValueError) as error:
+        raise HTTPException(
+            status_code=500,
+            detail=f"{path.name} 형식 오류: {error}"
+        )
+
+
+def save_json(path: Path, data):
+    # 임시 파일에 먼저 저장한 후 원본 파일 교체
+    temp_path = path.with_suffix(path.suffix + ".tmp")
+
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+
+        with open(temp_path, "w", encoding="utf-8") as file:
+            json.dump(
+                data,
+                file,
+                ensure_ascii=False,
+                indent=2
+            )
+
+        # 저장이 완료된 임시 파일을 원본 파일로 교체
+        temp_path.replace(path)
+
+    except OSError as error:
+        # 임시 파일 정리
+        try:
+            if temp_path.exists():
+                temp_path.unlink()
+        except OSError:
+            pass
+
+        raise HTTPException(
+            status_code=500,
+            detail=f"{path.name} 저장 실패: {error}"
+        )
+
+
+# ============================================================
+# ID 생성 함수
+# ============================================================
+
+def load_id_counters():
+    # 카운터 파일 누락이나 손상 시 자동 초기화하지 않음
+    try:
+        with open(ID_COUNTERS_JSON_PATH, "r", encoding="utf-8-sig") as file:
+            counters = json.load(file)
+
+        if (
+            not isinstance(counters, dict)
+            or type(counters.get("version")) is not int
+            or counters["version"] != 1
+        ):
+            raise ValueError("ID 카운터 최상위 구조가 올바르지 않습니다.")
+
+        for key in ("last_request_id", "last_song_id", "last_playlist_id"):
+            value = counters.get(key)
+            if type(value) is not int or value < 0:
+                raise ValueError(f"{key}는 0 이상의 정수여야 합니다.")
+
+        return counters
+
+    except (OSError, ValueError) as error:
+        raise HTTPException(
+            status_code=500,
+            detail=f"id_counters.json 읽기 실패 또는 형식 오류: {error}"
+        ) from error
+
+
+def generate_id(items, key_name: str, prefix: str) -> str:
+    # 호출부에서 data_lock을 획득한 상태로 실행해야 함
+    counter_keys = {
+        "request_": "last_request_id",
+        "song_": "last_song_id",
+        "playlist_": "last_playlist_id"
+    }
+
+    counter_key = counter_keys.get(prefix)
+    if counter_key is None:
+        raise HTTPException(
+            status_code=500,
+            detail=f"지원하지 않는 ID 접두사입니다: {prefix}"
+        )
+
+    counters = load_id_counters()
+    last_number = counters[counter_key]
+
+    # 기존 데이터는 발급 기준이 아닌 카운터 정합성 검사에만 사용
+    for item in items:
+        item_id = item.get(key_name, "")
+
+        if isinstance(item_id, str) and item_id.startswith(prefix):
+            try:
+                number = int(item_id[len(prefix):])
+            except ValueError:
+                continue
+
+            if number > last_number:
+                raise HTTPException(
+                    status_code=500,
+                    detail=(
+                        f"{counter_key} 값이 기존 ID({item_id})보다 작습니다. "
+                        "ID 카운터 파일을 확인하세요."
+                    )
+                )
+
+    # 기존 형식을 유지하며 마지막 발급 번호에 1을 더함
+    next_number = last_number + 1
+    new_id = f"{prefix}{next_number:04d}"
+
+    # 실제 데이터 등록 전에 발급 번호를 먼저 저장하여 재사용 방지
+    # 이후 등록에 실패하더라도 발급한 번호는 되돌리지 않음
+    counters[counter_key] = next_number
+    save_json(ID_COUNTERS_JSON_PATH, counters)
+
+    return new_id
+
+
+# ============================================================
+# 파일명 생성 함수
+# ============================================================
+
+def sanitize_filename_part(value: str) -> str:
+    # Windows 파일명에서 사용할 수 없는 문자 제거
+    value = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", value)
+
+    # 연속 공백 및 밑줄 정리
+    value = re.sub(r"\s+", " ", value).strip()
+    value = value.strip(". ")
+
+    # Windows 예약 장치명 회피
+    reserved_names = {
+        "CON", "PRN", "AUX", "NUL",
+        *(f"COM{i}" for i in range(1, 10)),
+        *(f"LPT{i}" for i in range(1, 10))
+    }
+
+    if value.upper() in reserved_names:
+        value = f"_{value}"
+
+    return value
+
+
+def create_audio_filename(song_id: str, title: str, artist: str) -> str:
+    # 곡 제목과 가수명을 안전한 파일명으로 변환
+    safe_title = sanitize_filename_part(title)
+    safe_artist = sanitize_filename_part(artist)
+
+    # 가수명이 있으면 제목 뒤에 함께 표시
+    if safe_artist:
+        filename = f"{song_id}_{safe_title} - {safe_artist}.mp3"
+    else:
+        filename = f"{song_id}_{safe_title}.mp3"
+
+    # 파일명 길이 제한
+    if len(filename) > 180:
+        suffix = f" - {safe_artist}" if safe_artist else ""
+        max_title_length = max(20, 180 - len(song_id) - len(suffix) - 5)
+        safe_title = safe_title[:max_title_length].rstrip()
+        filename = (
+            f"{song_id}_{safe_title}{suffix}.mp3"
+            if safe_artist
+            else f"{song_id}_{safe_title}.mp3"
+        )
+
+    return filename
+
+
+# ============================================================
+# 기본 API
+# ============================================================
 
 @app.get("/")
 async def root():
@@ -29,3 +285,660 @@ async def health_check():
     return {
         "status": "healthy"
     }
+
+
+# ============================================================
+# 음원 등록 요청 API
+# ============================================================
+
+@app.post("/api/requests", status_code=201)
+async def create_music_request(request: MusicRequest):
+    # 입력값 앞뒤 공백 제거
+    title = request.title.strip()
+    artist = request.artist.strip()
+    source_url = request.source_url.strip()
+
+    # 곡 제목 필수 입력 확인
+    if not title:
+        raise HTTPException(
+            status_code=400,
+            detail="곡 제목을 입력해야 합니다."
+        )
+
+    # 가수명은 선택 입력
+    if not artist:
+        artist = ""
+
+    # HTTP 또는 HTTPS 주소인지 확인
+    parsed_url = urlparse(source_url)
+
+    if (
+        parsed_url.scheme not in ("http", "https")
+        or not parsed_url.netloc
+    ):
+        raise HTTPException(
+            status_code=400,
+            detail="올바른 HTTP 또는 HTTPS 음원 URL을 입력해야 합니다."
+        )
+
+    # 요청 JSON 읽기 및 요청 데이터 추가
+    with data_lock:
+        data = load_json(REQUESTS_JSON_PATH, "requests")
+
+        new_request = {
+            "request_id": generate_id(
+                data["requests"],
+                "request_id",
+                "request_"
+            ),
+            "title": title,
+            "artist": artist,
+            "source_url": source_url,
+            "status": "received",
+            "requested_at": datetime.now().isoformat(timespec="seconds"),
+            "completed_at": None,
+            "song_id": None
+        }
+
+        data["requests"].append(new_request)
+        save_json(REQUESTS_JSON_PATH, data)
+
+    # 등록 결과 반환
+    return {
+        "message": "음원 등록 요청이 접수되었습니다.",
+        "request": new_request
+    }
+
+
+# ============================================================
+# 음원 등록 요청 목록 조회 API
+# ============================================================
+
+@app.get("/api/requests")
+async def get_music_requests():
+    # 저장된 요청 목록 반환
+    with data_lock:
+        data = load_json(REQUESTS_JSON_PATH, "requests")
+
+    return {
+        "version": data["version"],
+        "total": len(data["requests"]),
+        "requests": data["requests"]
+    }
+
+
+# ============================================================
+# 음원 분석 및 등록 API
+# ============================================================
+
+@app.post("/api/requests/{request_id}/analyze")
+def analyze_music_request(request_id: str):
+    # 동기 분석은 FastAPI의 작업 스레드에서 실행하여 다른 API의 응답을 유지
+    # 요청 데이터와 음원 데이터 읽기
+    with data_lock:
+        requests_data = load_json(REQUESTS_JSON_PATH, "requests")
+        songs_data = load_json(SONGS_JSON_PATH, "songs")
+
+        # 요청 ID 검색
+        target_request = next(
+            (
+                item for item in requests_data["requests"]
+                if item.get("request_id") == request_id
+            ),
+            None
+        )
+
+        if target_request is None:
+            raise HTTPException(
+                status_code=404,
+                detail="해당 음원 등록 요청을 찾을 수 없습니다."
+            )
+
+        # 이미 등록된 요청인지 확인
+        if target_request.get("status") == "registered":
+            raise HTTPException(
+                status_code=409,
+                detail="이미 등록 완료된 요청입니다."
+            )
+
+        # 처리 중인 요청인지 확인
+        if target_request.get("status") == "analyzing":
+            raise HTTPException(
+                status_code=409,
+                detail="이미 분석 처리 중인 요청입니다."
+            )
+
+        # 허용된 요청 상태인지 확인
+        if target_request.get("status") not in ("received", "waiting_audio"):
+            raise HTTPException(
+                status_code=409,
+                detail="현재 상태에서는 음원 분석을 시작할 수 없습니다."
+            )
+
+        # 원본 음원 파일 경로
+        original_path = ORIGINAL_AUDIO_DIR / f"{request_id}.mp3"
+
+        if not original_path.is_file():
+            raise HTTPException(
+                status_code=404,
+                detail=(
+                    "원본 음원 파일을 찾을 수 없습니다. "
+                    f"audio/original/{request_id}.mp3 경로를 확인하세요."
+                )
+            )
+
+        # 요청 상태를 분석 중으로 변경
+        target_request["status"] = "analyzing"
+        save_json(REQUESTS_JSON_PATH, requests_data)
+
+    # 잠금 밖에서 실제 음원 분석 수행
+    try:
+        # GPU 분석을 순차 실행하고 기존 데이터 잠금은 점유하지 않음
+        with analysis_lock:
+            integrated_result = analyze_integrated(original_path)
+
+        # 기존 Librosa 정보는 그대로 유지하고 AI 분석 정보를 별도로 저장
+        analysis_result = integrated_result["librosa"]
+        playback_result = integrated_result["playback"]
+        ai_structure = {
+            key: value for key, value in integrated_result["ai_structure"].items()
+            if key != "path"
+        }
+
+    except Exception as error:
+        # 분석 실패 시 요청 상태를 대기 상태로 복구
+        with data_lock:
+            requests_data = load_json(REQUESTS_JSON_PATH, "requests")
+
+            failed_request = next(
+                (
+                    item for item in requests_data["requests"]
+                    if item.get("request_id") == request_id
+                ),
+                None
+            )
+
+            if failed_request is not None:
+                failed_request["status"] = "waiting_audio"
+                save_json(REQUESTS_JSON_PATH, requests_data)
+
+        raise HTTPException(
+            status_code=500,
+            detail=f"음원 분석 실패: {error}"
+        )
+
+    # 분석 결과 저장 및 요청 완료 처리
+    with data_lock:
+        requests_data = load_json(REQUESTS_JSON_PATH, "requests")
+        songs_data = load_json(SONGS_JSON_PATH, "songs")
+
+        target_request = next(
+            (
+                item for item in requests_data["requests"]
+                if item.get("request_id") == request_id
+            ),
+            None
+        )
+
+        if target_request is None:
+            raise HTTPException(
+                status_code=404,
+                detail="분석 완료 후 요청 데이터를 찾을 수 없습니다."
+            )
+
+        # 신규 음원 ID 생성 및 발급 번호 저장
+        try:
+            song_id = generate_id(
+                songs_data["songs"],
+                "id",
+                "song_"
+            )
+        except HTTPException:
+            # ID 발급 실패 시 분석 요청을 재시도 가능한 상태로 복구
+            target_request["status"] = "waiting_audio"
+            save_json(REQUESTS_JSON_PATH, requests_data)
+            raise
+
+        # 최종 음원 파일명 생성
+        audio_filename = create_audio_filename(
+            song_id,
+            target_request["title"],
+            target_request.get("artist", "")
+        )
+
+        analyzed_path = ANALYZED_AUDIO_DIR / audio_filename
+
+        # 분석 완료 음원 저장
+        try:
+            ANALYZED_AUDIO_DIR.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(original_path, analyzed_path)
+
+        except OSError as error:
+            raise HTTPException(
+                status_code=500,
+                detail=f"분석 완료 음원 저장 실패: {error}"
+            )
+
+        # 하이라이트 후보 중 첫 번째 구간을 기본 선택값으로 설정
+        highlight_candidates = analysis_result["highlight_candidates"]
+
+        if highlight_candidates:
+            default_highlight = highlight_candidates[0]
+        else:
+            default_highlight = {
+                "start": 0,
+                "end": min(30, analysis_result["duration"])
+            }
+
+        # songs.json에 신규 음원 정보 추가
+        new_song = {
+            "id": song_id,
+            "title": target_request["title"],
+            "artist": target_request.get("artist", ""),
+            "source_url": target_request["source_url"],
+            "audio": {
+                "filename": audio_filename,
+                "duration": analysis_result["duration"],
+                "format": "mp3"
+            },
+            "analysis": {
+                "analyzed": True,
+                "analyzed_at": datetime.now().isoformat(timespec="seconds"),
+                "bpm": analysis_result["bpm"],
+                "energy": analysis_result["energy"],
+                "highlight_candidates": highlight_candidates,
+                "method": integrated_result["analysis_method"],
+                "structure_model": integrated_result["ai_model"],
+                "structure": ai_structure,
+                "merged_segments": playback_result["merged_segments"],
+                "anchors": playback_result["anchors"],
+                "duration_difference": integrated_result["duration_difference"],
+                "review_required": integrated_result["review_required"],
+                "warnings": integrated_result["warnings"],
+                "elapsed_seconds": integrated_result["elapsed_seconds"]
+            },
+            "highlight": default_highlight,
+            # 자동 산출 후보이며 검수 전 승인된 구간으로 간주하지 않음
+            "playback_modes": playback_result["playback_modes"],
+            "playback_durations": playback_result["playback_durations"],
+            "review_status": "pending"
+        }
+
+        songs_data["songs"].append(new_song)
+
+        # 음원 데이터 먼저 저장
+        save_json(SONGS_JSON_PATH, songs_data)
+
+        # 요청 상태 및 연결된 음원 ID 갱신
+        target_request["status"] = "registered"
+        target_request["completed_at"] = datetime.now().isoformat(timespec="seconds")
+        target_request["song_id"] = song_id
+
+        save_json(REQUESTS_JSON_PATH, requests_data)
+
+    # 분석 및 등록 결과 반환
+    return {
+        "message": "음원 분석 및 등록이 완료되었습니다.",
+        "request_id": request_id,
+        "song": new_song
+    }
+
+# ============================================================
+# 삭제 공통 함수
+# ============================================================
+
+def validate_delete_id(value: str, prefix: str, stored: bool = False):
+    # 경로 조작 및 잘못된 ID 형식 차단
+    if not isinstance(value, str) or not re.fullmatch(
+        re.escape(prefix) + r"[0-9]{4,}", value
+    ):
+        raise HTTPException(
+            status_code=500 if stored else 400,
+            detail=f"올바르지 않은 {prefix} ID 형식입니다."
+        )
+
+
+def validate_delete_counters(request_ids, song_ids):
+    # 최고 ID 삭제로 카운터 불일치가 은폐되지 않도록 사전 검사
+    counters = load_id_counters()
+    for ids, prefix, key in (
+        (request_ids, "request_", "last_request_id"),
+        (song_ids, "song_", "last_song_id")
+    ):
+        for item_id in ids:
+            validate_delete_id(item_id, prefix, stored=True)
+            if int(item_id[len(prefix):]) > counters[key]:
+                raise HTTPException(
+                    status_code=500,
+                    detail=f"{key} 값이 기존 ID({item_id})보다 작습니다. 삭제를 중단합니다."
+                )
+
+
+def get_delete_audio_path(directory: Path, filename: str) -> Path:
+    # 지정된 음원 폴더 안의 단일 MP3 파일만 삭제 대상으로 허용
+    if (
+        not isinstance(filename, str)
+        or not filename.lower().endswith(".mp3")
+        or re.search(r'[<>:"/\\|?*\x00-\x1f]', filename)
+    ):
+        raise HTTPException(status_code=500, detail="삭제 대상 음원 파일명이 올바르지 않습니다.")
+
+    path = directory / filename
+    if path.is_symlink() or path.resolve().parent != directory.resolve():
+        raise HTTPException(status_code=500, detail="삭제 대상 음원 경로가 올바르지 않습니다.")
+    return path
+
+
+def restore_deleted_json(path: Path, content: bytes):
+    # 기존 JSON의 원본 바이트를 임시 파일을 거쳐 복구
+    temp_path = path.with_suffix(path.suffix + ".delete-rollback.tmp")
+    try:
+        temp_path.write_bytes(content)
+        temp_path.replace(path)
+    finally:
+        if temp_path.exists():
+            temp_path.unlink()
+
+
+def commit_deletion(json_updates, audio_paths):
+    # 호출부에서 data_lock을 획득한 상태로 실행해야 함
+    # 삭제 실패에 대비한 일시적 메모리 백업이며, 별도 보관 파일은 만들지 않음
+    json_backups = {}
+    audio_backups = {}
+    missing_files = []
+    saved_paths = []
+    deleted_paths = []
+
+    try:
+        # 모든 삭제 대상의 읽기 가능 여부를 변경 전에 확인
+        for path, _ in json_updates:
+            json_backups[path] = path.read_bytes()
+
+        for path in dict.fromkeys(audio_paths):
+            try:
+                audio_backups[path] = path.read_bytes()
+            except FileNotFoundError:
+                missing_files.append(str(path.relative_to(PROJECT_DIR).as_posix()))
+
+        # JSON을 먼저 갱신하고 실제 음원을 삭제
+        for path, data in json_updates:
+            save_json(path, data)
+            saved_paths.append(path)
+
+        for path in audio_backups:
+            path.unlink()
+            deleted_paths.append(path)
+
+    except Exception as error:
+        # 일부 작업 실패 시 이미 변경된 데이터와 삭제된 음원을 복구 시도
+        rollback_errors = []
+        for path in reversed(deleted_paths):
+            try:
+                # 외부에서 새로 생성한 파일은 덮어쓰지 않음
+                with path.open("xb") as file:
+                    file.write(audio_backups[path])
+            except Exception as rollback_error:
+                rollback_errors.append(f"{path.name}: {rollback_error}")
+
+        for path in reversed(saved_paths):
+            try:
+                restore_deleted_json(path, json_backups[path])
+            except Exception as rollback_error:
+                rollback_errors.append(f"{path.name}: {rollback_error}")
+
+        reason = error.detail if isinstance(error, HTTPException) else str(error)
+        if rollback_errors:
+            detail = (
+                f"삭제 실패 및 일부 복구 실패: {reason}. "
+                f"수동 정합성 확인 필요: {'; '.join(rollback_errors)}"
+            )
+        else:
+            detail = f"삭제 실패: {reason}. 완료된 변경 사항을 복구했습니다."
+        raise HTTPException(status_code=500, detail=detail) from error
+
+    return {
+        "deleted_audio_files": [
+            path.relative_to(PROJECT_DIR).as_posix() for path in deleted_paths
+        ],
+        "missing_audio_files": missing_files
+    }
+
+
+# ============================================================
+# 미등록 음원 요청 영구 삭제 API
+# ============================================================
+
+@app.delete("/api/requests/{request_id}")
+async def delete_music_request(request_id: str):
+    validate_delete_id(request_id, "request_")
+
+    with data_lock:
+        requests_data = load_json(REQUESTS_JSON_PATH, "requests")
+        targets = [
+            item for item in requests_data["requests"]
+            if item.get("request_id") == request_id
+        ]
+        if not targets:
+            raise HTTPException(status_code=404, detail="해당 음원 등록 요청을 찾을 수 없습니다.")
+        if len(targets) != 1:
+            raise HTTPException(status_code=500, detail="중복 요청 ID가 존재합니다. 삭제를 중단합니다.")
+
+        target = targets[0]
+        if target.get("status") == "analyzing":
+            raise HTTPException(status_code=409, detail="분석 중인 요청은 삭제할 수 없습니다.")
+        if target.get("status") == "registered" or target.get("song_id") is not None:
+            raise HTTPException(status_code=409, detail="등록된 요청은 곡 삭제 API를 이용하세요.")
+        if target.get("status") not in ("received", "waiting_audio"):
+            raise HTTPException(status_code=409, detail="현재 상태에서는 요청을 삭제할 수 없습니다.")
+
+        validate_delete_counters([request_id], [])
+        original_path = get_delete_audio_path(ORIGINAL_AUDIO_DIR, f"{request_id}.mp3")
+
+        # 다른 요청 데이터와 카운터는 그대로 유지
+        requests_data["requests"] = [
+            item for item in requests_data["requests"]
+            if item.get("request_id") != request_id
+        ]
+        result = commit_deletion(
+            [(REQUESTS_JSON_PATH, requests_data)], [original_path]
+        )
+
+    return {
+        "message": "음원 등록 요청이 영구 삭제되었습니다.",
+        "request_id": request_id,
+        **result
+    }
+
+
+# ============================================================
+# 등록 음원 영구 삭제 API
+# ============================================================
+
+@app.delete("/api/songs/{song_id}")
+async def delete_song(song_id: str):
+    validate_delete_id(song_id, "song_")
+
+    with data_lock:
+        songs_data = load_json(SONGS_JSON_PATH, "songs")
+        requests_data = load_json(REQUESTS_JSON_PATH, "requests")
+        playlists_data = load_json(PLAYLISTS_JSON_PATH, "playlists")
+
+        targets = [item for item in songs_data["songs"] if item.get("id") == song_id]
+        if not targets:
+            raise HTTPException(status_code=404, detail="해당 등록 음원을 찾을 수 없습니다.")
+        if len(targets) != 1:
+            raise HTTPException(status_code=500, detail="중복 곡 ID가 존재합니다. 삭제를 중단합니다.")
+
+        target = targets[0]
+        linked_requests = [
+            item for item in requests_data["requests"] if item.get("song_id") == song_id
+        ]
+        if any(item.get("status") == "analyzing" for item in linked_requests):
+            raise HTTPException(status_code=409, detail="분석 중인 요청과 연결된 곡은 삭제할 수 없습니다.")
+        if any(item.get("status") != "registered" for item in linked_requests):
+            raise HTTPException(status_code=500, detail="연결된 요청의 상태가 올바르지 않습니다.")
+
+        request_ids = [item.get("request_id") for item in linked_requests]
+        validate_delete_counters(request_ids, [song_id])
+        for request_id in request_ids:
+            if sum(item.get("request_id") == request_id for item in requests_data["requests"]) != 1:
+                raise HTTPException(status_code=500, detail="중복 요청 ID가 존재합니다. 삭제를 중단합니다.")
+
+        # 곡에 기록된 실제 파일명만 삭제하며 다른 곡의 파일은 보호
+        audio_info = target.get("audio")
+        filename = audio_info.get("filename") if isinstance(audio_info, dict) else None
+        analyzed_path = get_delete_audio_path(ANALYZED_AUDIO_DIR, filename)
+        if not filename.startswith(f"{song_id}_"):
+            raise HTTPException(status_code=500, detail="곡 ID와 음원 파일명이 일치하지 않습니다.")
+        for item in songs_data["songs"]:
+            if item is target:
+                continue
+            other_audio = item.get("audio")
+            other_filename = other_audio.get("filename") if isinstance(other_audio, dict) else None
+            if isinstance(other_filename, str) and other_filename.casefold() == filename.casefold():
+                raise HTTPException(status_code=409, detail="다른 곡과 공유하는 음원 파일은 삭제할 수 없습니다.")
+
+        audio_paths = [analyzed_path] + [
+            get_delete_audio_path(ORIGINAL_AUDIO_DIR, f"{request_id}.mp3")
+            for request_id in request_ids
+        ]
+
+        # 모든 플레이리스트에서 해당 곡 참조만 제거하고 기존 순서는 유지
+        updated_playlists = []
+        for playlist in playlists_data["playlists"]:
+            if not isinstance(playlist, dict) or not isinstance(playlist.get("song_ids"), list):
+                raise HTTPException(status_code=500, detail="플레이리스트의 song_ids 형식이 올바르지 않습니다.")
+            old_ids = playlist["song_ids"]
+            new_ids = [item for item in old_ids if item != song_id]
+            if len(old_ids) != len(new_ids):
+                playlist["song_ids"] = new_ids
+                updated_playlists.append({
+                    "playlist_id": playlist.get("id"),
+                    "removed_count": len(old_ids) - len(new_ids)
+                })
+
+        songs_data["songs"] = [item for item in songs_data["songs"] if item.get("id") != song_id]
+        requests_data["requests"] = [
+            item for item in requests_data["requests"] if item.get("song_id") != song_id
+        ]
+
+        # 변경된 JSON만 저장하며 ID 카운터는 수정하지 않음
+        json_updates = [(SONGS_JSON_PATH, songs_data)]
+        if linked_requests:
+            json_updates.append((REQUESTS_JSON_PATH, requests_data))
+        if updated_playlists:
+            json_updates.append((PLAYLISTS_JSON_PATH, playlists_data))
+
+        result = commit_deletion(json_updates, audio_paths)
+
+    return {
+        "message": "등록 음원 및 관련 데이터가 영구 삭제되었습니다.",
+        "song_id": song_id,
+        "deleted_request_ids": request_ids,
+        "updated_playlists": updated_playlists,
+        **result
+    }
+
+
+# ============================================================
+# 등록 음원 조회 공통 함수
+# ============================================================
+
+def find_registered_song(song_id: str):
+    # 호출부에서 data_lock을 획득한 상태로 실행해야 함
+    validate_delete_id(song_id, "song_")
+    songs_data = load_json(SONGS_JSON_PATH, "songs")
+    targets = [item for item in songs_data["songs"] if item.get("id") == song_id]
+
+    if not targets:
+        raise HTTPException(status_code=404, detail="해당 등록 음원을 찾을 수 없습니다.")
+    if len(targets) != 1:
+        raise HTTPException(status_code=500, detail="중복 곡 ID가 존재합니다.")
+
+    return targets[0]
+
+
+def get_playable_audio_path(song: dict) -> Path:
+    # 등록된 곡에 기록된 파일명으로만 실제 재생 경로를 결정
+    audio_info = song.get("audio")
+    filename = audio_info.get("filename") if isinstance(audio_info, dict) else None
+
+    if (
+        not isinstance(filename, str)
+        or not filename.lower().endswith(".mp3")
+        or not filename.startswith(f'{song["id"]}_')
+        or re.search(r'[<>:"/\\|?*\x00-\x1f]', filename)
+    ):
+        raise HTTPException(status_code=500, detail="등록 음원 파일명이 올바르지 않습니다.")
+
+    path = ANALYZED_AUDIO_DIR / filename
+
+    # 다른 폴더나 심볼릭 링크를 통한 파일 접근 차단
+    try:
+        if path.is_symlink() or path.resolve().parent != ANALYZED_AUDIO_DIR.resolve():
+            raise HTTPException(status_code=500, detail="등록 음원 경로가 올바르지 않습니다.")
+        if not path.is_file():
+            raise HTTPException(status_code=404, detail="등록 음원 MP3 파일을 찾을 수 없습니다.")
+    except (OSError, RuntimeError) as error:
+        raise HTTPException(status_code=500, detail="등록 음원 경로를 확인할 수 없습니다.") from error
+
+    return path
+
+
+# ============================================================
+# 등록 음원 목록 및 상세 조회 API
+# ============================================================
+
+@app.get("/api/songs")
+async def get_songs(response: Response):
+    # 검수 대기 및 승인 음원을 모두 조회하며 저장 순서를 유지
+    with data_lock:
+        data = load_json(SONGS_JSON_PATH, "songs")
+
+    # 삭제 또는 등록 이후 항상 최신 목록을 조회하도록 캐시 방지
+    response.headers["Cache-Control"] = "no-store"
+    return {
+        "version": data["version"],
+        "total": len(data["songs"]),
+        "songs": data["songs"]
+    }
+
+
+@app.get("/api/songs/{song_id}")
+async def get_song(song_id: str, response: Response):
+    # 자동 분석 결과와 현재 검수 상태를 포함한 기존 곡 정보 반환
+    with data_lock:
+        song = find_registered_song(song_id)
+
+    response.headers["Cache-Control"] = "no-store"
+    return {"song": song}
+
+
+# ============================================================
+# 등록 음원 재생 API
+# ============================================================
+
+@app.head("/api/songs/{song_id}/audio", include_in_schema=False)
+@app.get(
+    "/api/songs/{song_id}/audio",
+    response_class=FileResponse,
+    responses={
+        200: {"content": {"audio/mpeg": {}}, "description": "전체 MP3 음원"},
+        206: {"content": {"audio/mpeg": {}}, "description": "MP3 일부 바이트"},
+        404: {"description": "곡 또는 음원 파일 없음"},
+        416: {"description": "요청한 바이트 범위가 올바르지 않음"}
+    }
+)
+async def get_song_audio(song_id: str):
+    # 검수 대기 음원도 확인 및 미리 듣기를 위해 재생 허용
+    with data_lock:
+        song = find_registered_song(song_id)
+        audio_path = get_playable_audio_path(song)
+
+    # 파일 전체를 메모리에 올리지 않고 전송하며 바이트 범위 요청을 지원
+    # 파일명 헤더를 지정하지 않아 브라우저에서 직접 재생할 수 있도록 구성
+    return FileResponse(
+        path=audio_path,
+        media_type="audio/mpeg",
+        headers={"Cache-Control": "no-store"}
+    )

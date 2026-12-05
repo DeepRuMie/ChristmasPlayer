@@ -1,0 +1,190 @@
+
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <meta name="theme-color" content="#102c25">
+    <title>Christmas Player</title>
+    <link rel="stylesheet" href="css/style.css">
+</head>
+<body>
+    <div class="snow-container" id="snowContainer"></div>
+
+    <div class="app-container">
+        <header class="top-header">
+            <div class="brand">
+                <span class="brand-icon">✦</span>
+                <div>
+                    <h1>CHRISTMAS PLAYER</h1>
+                    <p>YOUR CHRISTMAS MUSIC EXPERIENCE</p>
+                </div>
+            </div>
+
+            <div class="header-date">
+                <span>✧</span>
+                <span id="currentDate">MERRY CHRISTMAS</span>
+                <span>✧</span>
+            </div>
+
+            <div class="header-status">
+                <span class="status-light"></span>
+                <span>CHRISTMAS MODE</span>
+            </div>
+        </header>
+
+        <main class="main-layout">
+            <section class="player-section">
+                <div class="section-heading">
+                    <span class="eyebrow">NOW PLAYING</span>
+                    <span class="live-indicator">
+                        <span></span> LIVE PLAYER
+                    </span>
+                </div>
+
+                <div class="album-art" id="albumArt">
+                    <div class="album-decoration decoration-top">✦</div>
+                    <div class="album-decoration decoration-left">❄</div>
+                    <div class="album-decoration decoration-right">✧</div>
+                    <div class="album-decoration decoration-bottom">✦</div>
+
+                    <div class="album-content">
+                        <div class="album-small-title">THE MAGIC OF</div>
+                        <div class="album-main-title">CHRISTMAS</div>
+                        <div class="album-subtitle">A TIME FOR JOY & LOVE</div>
+                        <div class="album-tree">🎄</div>
+                        <div class="album-year">CHRISTMAS MUSIC COLLECTION</div>
+                    </div>
+                </div>
+
+                <div class="track-information">
+                    <div class="track-text">
+                        <span class="eyebrow">CURRENT TRACK</span>
+                        <h2 id="trackTitle">Christmas is waiting</h2>
+                        <p id="trackArtist">Select your Christmas music</p>
+                    </div>
+                    <button class="favorite-button" id="favoriteButton"
+                            type="button" aria-label="즐겨찾기">
+                        ♡
+                    </button>
+                </div>
+
+                <div class="progress-section">
+                    <input type="range" id="progressBar"
+                           class="progress-bar" min="0" max="100"
+                           value="0" step="0.1"
+                           aria-label="재생 위치">
+                    <div class="time-information">
+                        <span id="currentTime">00:00</span>
+                        <span id="duration">00:00</span>
+                    </div>
+                </div>
+
+                <div class="playback-controls">
+                    <button class="control-button secondary"
+                            id="shuffleButton" type="button"
+                            aria-label="셔플">⤨</button>
+                    <button class="control-button"
+                            id="previousButton" type="button"
+                            aria-label="이전 곡">|◀</button>
+                    <button class="play-button" id="playButton"
+                            type="button" aria-label="재생">▶</button>
+                    <button class="control-button"
+                            id="nextButton" type="button"
+                            aria-label="다음 곡">▶|</button>
+                    <button class="control-button secondary"
+                            id="repeatButton" type="button"
+                            aria-label="반복">↻</button>
+                </div>
+
+                <div class="volume-section">
+                    <span>♪</span>
+                    <input type="range" id="volumeBar"
+                           class="volume-bar" min="0" max="1"
+                           value="0.8" step="0.01"
+                           aria-label="볼륨">
+                    <span id="volumeValue">80%</span>
+                </div>
+            </section>
+
+            <aside class="playlist-section">
+                <div class="playlist-header">
+                    <div>
+                        <span class="eyebrow">YOUR MUSIC COLLECTION</span>
+                        <h2>Christmas Playlist</h2>
+                        <p id="playlistCount">LOADING LIBRARY...</p>
+                    </div>
+                    <button class="add-music-button"
+                            id="reloadLibraryButton" type="button">
+                        ↻ REFRESH LIBRARY
+                    </button>
+                </div>
+
+                <div class="playlist-tools">
+                    <div class="search-box">
+                        <span>⌕</span>
+                        <input type="search" id="searchInput"
+                               placeholder="Search your music..."
+                               aria-label="음악 검색">
+                    </div>
+                    <button class="sort-button" id="sortButton"
+                            type="button">TITLE ↕</button>
+                </div>
+
+                <div class="playlist-column-heading">
+                    <span>#</span>
+                    <span>TITLE / ARTIST</span>
+                    <span>DURATION</span>
+                    <span></span>
+                </div>
+
+                <div class="playlist-list" id="playlistList">
+                    <div class="empty-playlist" id="emptyPlaylist">
+                        <div class="empty-icon">♫</div>
+                        <h3>Your playlist is waiting</h3>
+                        <p>Add your Christmas music to get started.</p>
+                    </div>
+                </div>
+
+                <div class="playlist-footer">
+                    <span id="totalDuration">TOTAL 00:00</span>
+                    <span>MADE FOR CHRISTMAS ✦</span>
+                </div>
+            </aside>
+        </main>
+
+        <footer class="bottom-panel">
+            <div class="crossfade-setting">
+                <div class="setting-title">
+                    <span class="setting-icon">⇄</span>
+                    <div>
+                        <strong>CROSSFADE</strong>
+                        <small>Seamless music transition</small>
+                    </div>
+                </div>
+
+                <label class="switch">
+                    <input type="checkbox" id="crossfadeToggle">
+                    <span class="switch-slider"></span>
+                </label>
+
+                <div class="crossfade-duration">
+                    <span>FADE TIME</span>
+                    <input type="range" id="crossfadeDuration"
+                           min="1" max="12" value="5" step="1">
+                    <strong><span id="crossfadeValue">5</span> SEC</strong>
+                </div>
+            </div>
+
+            <div class="footer-message">
+                <span>❄</span>
+                <p>LET THE CHRISTMAS MAGIC BEGIN</p>
+                <span>❄</span>
+            </div>
+        </footer>
+    </div>
+
+    <script src="js/audio_provider.js"></script>
+    <script src="js/player.js"></script>
+</body>
+</html>

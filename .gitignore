@@ -1,6 +1,6 @@
-
 # Python 가상환경
 .venv/
+.venv_structure/
 venv/
 
 # Python 캐시
@@ -17,6 +17,7 @@ __pycache__/
 .env.*
 
 # 로그 및 임시 파일
+logs/
 *.log
 *.tmp
 
@@ -25,3 +26,6 @@ __pycache__/
 *.wav
 *.flac
 *.m4a
+
+# 운영 데이터
+/data/id_counters.json
