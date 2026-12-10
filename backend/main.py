@@ -4,24 +4,36 @@
 # 수정일시  : 2026-12-06
 # ============================================================
 
-import json
+import sqlite3
 import re
 import threading
 import tempfile
+import os
+import json
+import hashlib
+import uuid
+import logging
+import stat
 
+from contextlib import asynccontextmanager
+from contextvars import ContextVar
 from datetime import datetime
 from pathlib import Path
-from urllib.parse import urlparse
+from typing import Literal
+from urllib.parse import urlparse, parse_qs
 
-from fastapi import FastAPI, HTTPException, Request, Response
-from fastapi.responses import FileResponse
-from pydantic import BaseModel, Field
+from fastapi import FastAPI, HTTPException, Request, Response, BackgroundTasks, Query
+from fastapi.responses import FileResponse, JSONResponse, RedirectResponse
+from pydantic import BaseModel, Field, StrictInt, StrictBool, StrictStr
 from starlette.concurrency import run_in_threadpool
 
+from backend import database_manager, data_repository, playlist_manager, cover_manager, playback_manager
+from backend.playback_order import DEFAULT_POLICY
+from backend import music_metadata, frontend_files, playback_state
 from backend.audio_importer import AudioImportError, MAX_AUDIO_BYTES, publish_mp3
 from backend.audio_downloader import (
     AudioDownloadError, AudioDownloadTimeout, UnsupportedAudioSource,
-    download_mp3, validate_download_source, download_method
+    download_mp3, validate_download_source, download_method, normalize_youtube_url, TEST_AUDIO_URL
 )
 
 from analyzer.analysis_pipeline import analyze_integrated
@@ -34,30 +46,55 @@ from analyzer.analysis_pipeline import analyze_integrated
 # 프로젝트 루트 경로
 PROJECT_DIR = Path(__file__).resolve().parent.parent
 
-# JSON 데이터 파일 경로
-REQUESTS_JSON_PATH = PROJECT_DIR / "data" / "requests.json"
-SONGS_JSON_PATH = PROJECT_DIR / "data" / "songs.json"
-PLAYLISTS_JSON_PATH = PROJECT_DIR / "data" / "playlists.json"
-ID_COUNTERS_JSON_PATH = PROJECT_DIR / "data" / "id_counters.json"
+# SQLite 데이터베이스 경로
+DB_PATH = database_manager.DB_PATH
 
 # 음원 저장 경로
 AUDIO_DIR = PROJECT_DIR / "audio"
 
-# JSON 및 음원 처리 동시 접근 방지용 잠금
+# 단일 서버 프로세스 내 DB 및 음원 처리 동시 접근 방지용 잠금
 data_lock = threading.Lock()
 
 # 여러 음원이 동시에 GPU 분석을 실행하지 않도록 분석 전용 잠금 사용
 analysis_lock = threading.Lock()
+
+# 자동 처리 예약 및 실행 중에는 동일 요청의 다른 수동 처리를 차단함
+active_auto_requests = set()
+auto_worker_request = ContextVar("auto_worker_request", default=None)
+
+# 단일 서버 프로세스의 재분석 작업 상태. 실제 분석 결과는 SQLite에 보존한다.
+reanalysis_jobs = {}
+legacy_analysis_pins = {}
 
 
 # ============================================================
 # FastAPI 애플리케이션 생성
 # ============================================================
 
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    # 기존 JSON은 자동 이전하지 않으며 DB 누락 시 조용히 빈 DB를 생성하지 않음
+    if not DB_PATH.is_file() and any((PROJECT_DIR / "data" / name).exists()
+                                    for name in ("songs.json", "requests.json", "playlists.json", "id_counters.json")):
+        raise RuntimeError("SQLite DB가 없습니다. 기존 DB를 복원하거나 명시적으로 초기화하세요.")
+    database_manager.initialize_database(DB_PATH)
+    # 이전 서버에서 중단된 자동 요청은 임의 재다운로드하지 않고 재시도 가능 상태로 복구함
+    with data_lock, database_manager.transaction(DB_PATH) as db:
+        db.execute("""UPDATE requests SET status = 'waiting_audio'
+                      WHERE auto_process = 1 AND status IN ('importing', 'analyzing')""")
+        db.execute("""UPDATE requests SET processing_error = COALESCE(processing_error, ?)
+                      WHERE auto_process = 1 AND status != 'registered'""",
+                   ('서버 재시작으로 처리 중단: 동일 URL로 다시 신청하여 재시도할 수 있습니다.',))
+    with data_lock:
+        reconcile_missing_audio_locked()
+    yield
+
+
 app = FastAPI(
     title="Christmas Player API",
     description="크리스마스 플레이어 서버",
-    version="1.6.0"
+    version="1.7.0",
+    lifespan=lifespan
 )
 
 
@@ -77,149 +114,62 @@ class MusicRequest(BaseModel):
 
 
 # ============================================================
-# 공통 JSON 파일 관리 함수
+# 공통 SQLite 데이터 관리 함수
 # ============================================================
 
-def load_json(path: Path, key: str):
-    # JSON 파일 존재 여부 확인
-    if not path.exists():
-        raise HTTPException(
-            status_code=500,
-            detail=f"{path.name} 파일을 찾을 수 없습니다."
-        )
+@app.exception_handler(sqlite3.Error)
+async def database_error_handler(request: Request, error: sqlite3.Error):
+    # 내부 SQL 및 경로 정보를 응답에 노출하지 않음
+    return JSONResponse(status_code=500, content={"detail": "데이터베이스 처리 실패"})
 
+
+def load_requests(connection=None):
+    return data_repository.load_requests(DB_PATH, connection)
+
+
+def load_songs(connection=None):
     try:
-        # UTF-8 인코딩으로 JSON 읽기
-        with open(path, "r", encoding="utf-8") as file:
-            data = json.load(file)
-
-        # JSON 최상위 구조 확인
-        if (
-            not isinstance(data, dict)
-            or data.get("version") != 1
-            or not isinstance(data.get(key), list)
-        ):
-            raise ValueError("JSON 최상위 구조가 올바르지 않습니다.")
-
-        return data
-
-    except (json.JSONDecodeError, ValueError) as error:
-        raise HTTPException(
-            status_code=500,
-            detail=f"{path.name} 형식 오류: {error}"
-        )
+        return data_repository.load_songs(DB_PATH, connection)
+    except ValueError as error:
+        raise HTTPException(status_code=500, detail="등록 음원 데이터 형식 오류") from error
 
 
-def save_json(path: Path, data):
-    # 임시 파일에 먼저 저장한 후 원본 파일 교체
-    temp_path = path.with_suffix(path.suffix + ".tmp")
+def load_playlists(connection=None):
+    return data_repository.load_playlists(DB_PATH, connection)
 
+
+def load_id_counters(connection=None):
     try:
-        path.parent.mkdir(parents=True, exist_ok=True)
-
-        with open(temp_path, "w", encoding="utf-8") as file:
-            json.dump(
-                data,
-                file,
-                ensure_ascii=False,
-                indent=2
-            )
-
-        # 저장이 완료된 임시 파일을 원본 파일로 교체
-        temp_path.replace(path)
-
-    except OSError as error:
-        # 임시 파일 정리
-        try:
-            if temp_path.exists():
-                temp_path.unlink()
-        except OSError:
-            pass
-
-        raise HTTPException(
-            status_code=500,
-            detail=f"{path.name} 저장 실패: {error}"
-        )
-
-
-# ============================================================
-# ID 생성 함수
-# ============================================================
-
-def load_id_counters():
-    # 카운터 파일 누락이나 손상 시 자동 초기화하지 않음
-    try:
-        with open(ID_COUNTERS_JSON_PATH, "r", encoding="utf-8-sig") as file:
-            counters = json.load(file)
-
-        if (
-            not isinstance(counters, dict)
-            or type(counters.get("version")) is not int
-            or counters["version"] != 1
-        ):
-            raise ValueError("ID 카운터 최상위 구조가 올바르지 않습니다.")
-
-        for key in ("last_request_id", "last_song_id", "last_playlist_id"):
-            value = counters.get(key)
-            if type(value) is not int or value < 0:
-                raise ValueError(f"{key}는 0 이상의 정수여야 합니다.")
-
-        return counters
-
-    except (OSError, ValueError) as error:
-        raise HTTPException(
-            status_code=500,
-            detail=f"id_counters.json 읽기 실패 또는 형식 오류: {error}"
-        ) from error
+        return data_repository.load_id_counters(DB_PATH, connection)
+    except RuntimeError as error:
+        raise HTTPException(status_code=500, detail=str(error)) from error
 
 
 def generate_id(items, key_name: str, prefix: str) -> str:
-    # 호출부에서 data_lock을 획득한 상태로 실행해야 함
-    counter_keys = {
-        "request_": "last_request_id",
-        "song_": "last_song_id",
-        "playlist_": "last_playlist_id"
-    }
+    # 기존 호출 형식 유지. 실제 ID 및 예약 ID 정합성은 DB 관리 모듈에서 검사함
+    counter_types = {"request_": "request", "song_": "song", "playlist_": "playlist"}
+    if prefix not in counter_types:
+        raise HTTPException(status_code=500, detail=f"지원하지 않는 ID 접두사입니다: {prefix}")
+    try:
+        return database_manager.generate_id(counter_types[prefix], DB_PATH)
+    except RuntimeError as error:
+        raise HTTPException(status_code=500, detail=str(error)) from error
 
-    counter_key = counter_keys.get(prefix)
-    if counter_key is None:
-        raise HTTPException(
-            status_code=500,
-            detail=f"지원하지 않는 ID 접두사입니다: {prefix}"
-        )
 
-    counters = load_id_counters()
-    last_number = counters[counter_key]
+def save_request(target, expected, connection=None):
+    # 다른 처리에서 요청이 변경된 경우 기존 상태를 덮어쓰지 않음
+    if connection is None:
+        with database_manager.transaction(DB_PATH) as db:
+            save_request(target, expected, db)
+    elif not data_repository.update_request(connection, target, expected):
+        raise HTTPException(status_code=409, detail="요청 상태가 변경되었습니다.")
 
-    # 기존 데이터는 발급 기준이 아닌 카운터 정합성 검사에만 사용
-    for item in items:
-        item_id = item.get(key_name, "")
 
-        if isinstance(item_id, str) and item_id.startswith(prefix):
-            try:
-                number = int(item_id[len(prefix):])
-            except ValueError:
-                continue
-
-            if number > last_number:
-                raise HTTPException(
-                    status_code=500,
-                    detail=(
-                        f"{counter_key} 값이 기존 ID({item_id})보다 작습니다. "
-                        "ID 카운터 파일을 확인하세요."
-                    )
-                )
-
-    # 기존 형식을 유지하며 마지막 발급 번호에 1을 더함
-    next_number = last_number + 1
-    new_id = f"{prefix}{next_number:04d}"
-
-    # 실제 데이터 등록 전에 발급 번호를 먼저 저장하여 재사용 방지
-    # 이후 등록에 실패하더라도 발급한 번호는 되돌리지 않음
-    counters[counter_key] = next_number
-    save_json(ID_COUNTERS_JSON_PATH, counters)
-
-    return new_id
+def reset_request_status(request_id, expected_status):
+    # 예약 정보 및 이미 저장한 파일을 유지하고 해당 상태에서만 재시도 가능하게 복구
+    with database_manager.transaction(DB_PATH) as db:
+        db.execute("UPDATE requests SET status = 'waiting_audio' WHERE request_id = ? AND status = ?",
+                   (request_id, expected_status))
 
 
 # ============================================================
@@ -288,7 +238,7 @@ async def health_check():
 # ============================================================
 
 @app.post("/api/requests", status_code=201)
-async def create_music_request(request: MusicRequest):
+async def create_music_request(request: MusicRequest, background_tasks: BackgroundTasks, auto_process: bool = True):
     # 입력값 앞뒤 공백 제거
     title = request.title.strip()
     artist = request.artist.strip()
@@ -317,9 +267,13 @@ async def create_music_request(request: MusicRequest):
             detail="올바른 HTTP 또는 HTTPS 음원 URL을 입력해야 합니다."
         )
 
-    # 요청 JSON 읽기 및 요청 데이터 추가
+    # 일반 신청은 자동 처리하며 기존 수동 등록 흐름도 명시적으로 선택할 수 있음
+    if auto_process:
+        return submit_auto_request(title, artist, source_url, background_tasks)
+
+    # SQLite에 요청 데이터 추가
     with data_lock:
-        data = load_json(REQUESTS_JSON_PATH, "requests")
+        data = load_requests()
 
         new_request = {
             "request_id": generate_id(
@@ -338,8 +292,8 @@ async def create_music_request(request: MusicRequest):
             "audio_filename": None
         }
 
-        data["requests"].append(new_request)
-        save_json(REQUESTS_JSON_PATH, data)
+        with database_manager.transaction(DB_PATH) as db:
+            data_repository.insert_request(db, new_request)
 
     # 등록 결과 반환
     return {
@@ -356,7 +310,8 @@ async def create_music_request(request: MusicRequest):
 async def get_music_requests():
     # 저장된 요청 목록 반환
     with data_lock:
-        data = load_json(REQUESTS_JSON_PATH, "requests")
+        reconcile_missing_audio_locked()
+        data = load_requests()
 
     return {
         "version": data["version"],
@@ -415,8 +370,9 @@ def get_reserved_audio(target, requests_data, songs_data, required=True):
 async def prepare_music_request(request_id: str):
     # 실제 음원을 저장하기 전에 곡 ID와 최종 파일명을 발급
     with data_lock:
-        requests_data = load_json(REQUESTS_JSON_PATH, "requests")
-        songs_data = load_json(SONGS_JSON_PATH, "songs")
+        guard_auto_request(request_id, check_source=True)
+        requests_data = load_requests()
+        songs_data = load_songs()
         target = get_target_request(requests_data, request_id)
         if target.get("status") not in ("received", "waiting_audio") or target.get("song_id") is not None:
             raise HTTPException(status_code=409, detail="현재 상태에서는 음원 저장 준비를 할 수 없습니다.")
@@ -432,10 +388,11 @@ async def prepare_music_request(request_id: str):
             AUDIO_DIR.mkdir(parents=True, exist_ok=True)
             if any(item.name.casefold().startswith(f"{song_id}_".casefold()) for item in AUDIO_DIR.iterdir()):
                 raise HTTPException(status_code=409, detail="발급된 곡 ID의 파일이 이미 존재합니다. 확인이 필요합니다.")
+            expected = target.copy()
             target["reserved_song_id"] = song_id
             target["audio_filename"] = filename
             target["status"] = "waiting_audio"
-            save_json(REQUESTS_JSON_PATH, requests_data)
+            save_request(target, expected)
         else:
             # 동일 요청의 재호출은 새 ID를 발급하지 않음
             song_id, filename, path = reserved
@@ -481,8 +438,9 @@ async def import_music_request(request_id: str, request: Request):
     await prepare_music_request(request_id)
     partial = None
     with data_lock:
-        requests_data = load_json(REQUESTS_JSON_PATH, "requests")
-        songs_data = load_json(SONGS_JSON_PATH, "songs")
+        guard_auto_request(request_id, check_source=True)
+        requests_data = load_requests()
+        songs_data = load_songs()
         target = get_target_request(requests_data, request_id)
         if target.get("status") != "waiting_audio":
             raise HTTPException(status_code=409, detail="현재 상태에서는 음원을 수신할 수 없습니다.")
@@ -490,8 +448,9 @@ async def import_music_request(request_id: str, request: Request):
         if destination.exists():
             raise HTTPException(status_code=409, detail="예약 음원이 이미 있습니다. 기존 분석 API를 이용하세요.")
         # 수신 및 검증 중에 다른 API에서 분석하거나 삭제하지 못하도록 상태 변경
+        expected = target.copy()
         target["status"] = "importing"
-        save_json(REQUESTS_JSON_PATH, requests_data)
+        save_request(target, expected)
 
     try:
         # 최종 파일과 동일한 폴더에 임시 파일을 만들고 수신 크기를 제한
@@ -532,12 +491,7 @@ async def import_music_request(request_id: str, request: Request):
                 partial.unlink(missing_ok=True)
         finally:
             with data_lock:
-                requests_data = load_json(REQUESTS_JSON_PATH, "requests")
-                target = next((item for item in requests_data["requests"]
-                               if item.get("request_id") == request_id), None)
-                if target is not None and target.get("status") == "importing":
-                    target["status"] = "waiting_audio"
-                    save_json(REQUESTS_JSON_PATH, requests_data)
+                reset_request_status(request_id, "importing")
 
 
 # ============================================================
@@ -548,7 +502,8 @@ async def import_music_request(request_id: str, request: Request):
 async def download_music_request(request_id: str):
     # 요청에 저장된 주소가 지원되는 음원 주소인지 먼저 확인
     with data_lock:
-        requests_data = load_json(REQUESTS_JSON_PATH, "requests")
+        guard_auto_request(request_id, check_source=True)
+        requests_data = load_requests()
         target = get_target_request(requests_data, request_id)
         source_url = target.get("source_url")
         if target.get("status") not in ("received", "waiting_audio") or target.get("song_id") is not None:
@@ -562,8 +517,8 @@ async def download_music_request(request_id: str):
     await prepare_music_request(request_id)
     partial = None
     with data_lock:
-        requests_data = load_json(REQUESTS_JSON_PATH, "requests")
-        songs_data = load_json(SONGS_JSON_PATH, "songs")
+        requests_data = load_requests()
+        songs_data = load_songs()
         target = get_target_request(requests_data, request_id)
         if target.get("status") != "waiting_audio" or target.get("source_url") != source_url:
             raise HTTPException(status_code=409, detail="현재 상태에서는 음원을 다운로드할 수 없습니다.")
@@ -571,8 +526,9 @@ async def download_music_request(request_id: str):
         if destination.exists():
             raise HTTPException(status_code=409, detail="예약 음원이 이미 있습니다. 기존 분석 API를 이용하세요.")
         # 기존 수신 중 상태를 사용하여 다른 처리와의 충돌 방지
+        expected = target.copy()
         target["status"] = "importing"
-        save_json(REQUESTS_JSON_PATH, requests_data)
+        save_request(target, expected)
 
     try:
         # 다운로드와 기존 검증 및 저장 기능을 같은 임시 경로로 연결
@@ -607,12 +563,7 @@ async def download_music_request(request_id: str):
                 partial.unlink(missing_ok=True)
         finally:
             with data_lock:
-                requests_data = load_json(REQUESTS_JSON_PATH, "requests")
-                target = next((item for item in requests_data["requests"]
-                               if item.get("request_id") == request_id), None)
-                if target is not None and target.get("status") == "importing":
-                    target["status"] = "waiting_audio"
-                    save_json(REQUESTS_JSON_PATH, requests_data)
+                reset_request_status(request_id, "importing")
 
 
 # ============================================================
@@ -625,12 +576,45 @@ def analyze_music_request(request_id: str):
     return analyze_reserved_music(request_id)
 
 
+def analysis_fields(integrated_result):
+    # 기존 등록과 재분석에서 동일한 분석 결과 구성 및 기본 하이라이트를 사용한다.
+    analysis_result = integrated_result['librosa']
+    playback_result = integrated_result['playback']
+    ai_structure = {key: value for key, value in integrated_result['ai_structure'].items() if key != 'path'}
+    highlight_candidates = analysis_result['highlight_candidates']
+    default_highlight = highlight_candidates[0] if highlight_candidates else {
+        'start': 0, 'end': min(30, analysis_result['duration'])}
+    return {
+        "analysis": {
+            "analyzed": True,
+            "analyzed_at": datetime.now().isoformat(timespec="seconds"),
+            "bpm": analysis_result["bpm"],
+            "energy": analysis_result["energy"],
+            "highlight_candidates": highlight_candidates,
+            "method": integrated_result["analysis_method"],
+            "structure_model": integrated_result["ai_model"],
+            "structure": ai_structure,
+            "merged_segments": playback_result["merged_segments"],
+            "anchors": playback_result["anchors"],
+            "duration_difference": integrated_result["duration_difference"],
+            "review_required": integrated_result["review_required"],
+            "warnings": integrated_result["warnings"],
+            "elapsed_seconds": integrated_result["elapsed_seconds"]
+        },
+        "highlight": default_highlight,
+        # 자동 산출 후보이며 검수 전 승인된 구간으로 간주하지 않음
+        "playback_modes": playback_result["playback_modes"],
+        "playback_durations": playback_result["playback_durations"],
+    }
+
+
 def analyze_reserved_music(request_id: str, from_import: bool = False):
     # 동기 분석은 FastAPI의 작업 스레드에서 실행하여 다른 API의 응답을 유지
     # 요청 데이터와 음원 데이터 읽기
     with data_lock:
-        requests_data = load_json(REQUESTS_JSON_PATH, "requests")
-        songs_data = load_json(SONGS_JSON_PATH, "songs")
+        guard_auto_request(request_id, check_source=True)
+        requests_data = load_requests()
+        songs_data = load_songs()
 
         target_request = get_target_request(requests_data, request_id)
 
@@ -664,8 +648,9 @@ def analyze_reserved_music(request_id: str, from_import: bool = False):
             raise HTTPException(status_code=404, detail=f"음원 파일을 찾을 수 없습니다. audio/{audio_filename} 경로를 확인하세요.")
 
         # 요청 상태를 분석 중으로 변경
+        expected = target_request.copy()
         target_request["status"] = "analyzing"
-        save_json(REQUESTS_JSON_PATH, requests_data)
+        save_request(target_request, expected)
 
     # 잠금 밖에서 실제 음원 분석 수행
     try:
@@ -673,30 +658,13 @@ def analyze_reserved_music(request_id: str, from_import: bool = False):
         with analysis_lock:
             integrated_result = analyze_integrated(original_path)
 
-        # 기존 Librosa 정보는 그대로 유지하고 AI 분석 정보를 별도로 저장
         analysis_result = integrated_result["librosa"]
-        playback_result = integrated_result["playback"]
-        ai_structure = {
-            key: value for key, value in integrated_result["ai_structure"].items()
-            if key != "path"
-        }
+        fields = analysis_fields(integrated_result)
 
     except Exception as error:
         # 분석 실패 시 요청 상태를 대기 상태로 복구
         with data_lock:
-            requests_data = load_json(REQUESTS_JSON_PATH, "requests")
-
-            failed_request = next(
-                (
-                    item for item in requests_data["requests"]
-                    if item.get("request_id") == request_id
-                ),
-                None
-            )
-
-            if failed_request is not None:
-                failed_request["status"] = "waiting_audio"
-                save_json(REQUESTS_JSON_PATH, requests_data)
+            reset_request_status(request_id, "analyzing")
 
         raise HTTPException(
             status_code=500,
@@ -705,8 +673,8 @@ def analyze_reserved_music(request_id: str, from_import: bool = False):
 
     # 분석 결과 저장 및 요청 완료 처리
     with data_lock:
-        requests_data = load_json(REQUESTS_JSON_PATH, "requests")
-        songs_data = load_json(SONGS_JSON_PATH, "songs")
+        requests_data = load_requests()
+        songs_data = load_songs()
 
         target_request = next(
             (
@@ -729,85 +697,52 @@ def analyze_reserved_music(request_id: str, from_import: bool = False):
             target_request, requests_data, songs_data
         )
         if (current_id, current_filename, current_path) != (song_id, audio_filename, original_path) or not current_path.is_file():
-            target_request["status"] = "waiting_audio"
-            save_json(REQUESTS_JSON_PATH, requests_data)
+            reset_request_status(request_id, "analyzing")
             raise HTTPException(status_code=409, detail="분석 중 음원 예약 정보 또는 파일이 변경되었습니다.")
 
-        # 하이라이트 후보 중 첫 번째 구간을 기본 선택값으로 설정
-        highlight_candidates = analysis_result["highlight_candidates"]
-
-        if highlight_candidates:
-            default_highlight = highlight_candidates[0]
-        else:
-            default_highlight = {
-                "start": 0,
-                "end": min(30, analysis_result["duration"])
-            }
-
-        # songs.json에 신규 음원 정보 추가
+        # 신규 등록과 재분석에서 같은 분석 필드 형식을 사용한다.
         new_song = {
-            "id": song_id,
-            "title": target_request["title"],
-            "artist": target_request.get("artist", ""),
-            "source_url": target_request["source_url"],
-            "audio": {
-                "filename": audio_filename,
-                "duration": analysis_result["duration"],
-                "format": "mp3"
-            },
-            "analysis": {
-                "analyzed": True,
-                "analyzed_at": datetime.now().isoformat(timespec="seconds"),
-                "bpm": analysis_result["bpm"],
-                "energy": analysis_result["energy"],
-                "highlight_candidates": highlight_candidates,
-                "method": integrated_result["analysis_method"],
-                "structure_model": integrated_result["ai_model"],
-                "structure": ai_structure,
-                "merged_segments": playback_result["merged_segments"],
-                "anchors": playback_result["anchors"],
-                "duration_difference": integrated_result["duration_difference"],
-                "review_required": integrated_result["review_required"],
-                "warnings": integrated_result["warnings"],
-                "elapsed_seconds": integrated_result["elapsed_seconds"]
-            },
-            "highlight": default_highlight,
-            # 자동 산출 후보이며 검수 전 승인된 구간으로 간주하지 않음
-            "playback_modes": playback_result["playback_modes"],
-            "playback_durations": playback_result["playback_durations"],
-            "review_status": "pending"
+            "id": song_id, "title": target_request["title"],
+            "artist": target_request.get("artist", ""), "source_url": target_request["source_url"],
+            "audio": {"filename": audio_filename, "duration": analysis_result["duration"], "format": "mp3"},
+            **fields, "review_status": "pending"
         }
 
-        songs_data["songs"].append(new_song)
-
         # 등록 완료 후 예약 정보를 정리하고 실제 연결 ID만 유지
+        expected = target_request.copy()
         target_request["status"] = "registered"
         target_request["completed_at"] = datetime.now().isoformat(timespec="seconds")
         target_request["song_id"] = song_id
         target_request["reserved_song_id"] = None
         target_request["audio_filename"] = None
 
-        # 두 JSON 저장 중 오류가 발생하면 기존 곡 목록을 복구하고 예약을 유지
-        songs_backup = SONGS_JSON_PATH.read_bytes()
-        songs_saved = False
+        # 음원, 분석 결과 및 요청 완료를 동일 트랜잭션에서 확정
         try:
-            save_json(SONGS_JSON_PATH, songs_data)
-            songs_saved = True
-            save_json(REQUESTS_JSON_PATH, requests_data)
+            # 자동 신청만 기본 목록에 연결하고 수동 등록은 기존 동작을 유지함
+            with database_manager.transaction(DB_PATH, immediate=False) as db:
+                automatic = db.execute("SELECT auto_process FROM requests WHERE request_id = ?", (request_id,)).fetchone()[0]
+            playlist_id = default_playlist_id() if automatic else None
+            with database_manager.transaction(DB_PATH) as db:
+                if automatic:
+                    # 등록 완료 시점에도 기존 영상의 중복 수록 여부를 재확인함
+                    ensure_not_on_playlist(playlist_id, source_key(new_song['source_url']), db)
+                data_repository.insert_song(db, new_song)
+                save_request(target_request, expected, db)
+                if automatic:
+                    playlist_manager.add_song_in_transaction(db, playlist_id, song_id)
+                    sync_playback_membership(db, playlist_id)
+                    db.execute("UPDATE requests SET processing_error = NULL WHERE request_id = ?", (request_id,))
         except Exception as error:
-            if songs_saved:
-                restore_deleted_json(SONGS_JSON_PATH, songs_backup)
-            retry_data = load_json(REQUESTS_JSON_PATH, "requests")
-            retry_target = get_target_request(retry_data, request_id)
-            retry_target["status"] = "waiting_audio"
-            save_json(REQUESTS_JSON_PATH, retry_data)
+            reset_request_status(request_id, "analyzing")
             raise HTTPException(status_code=500, detail="등록 정보 저장 실패: 음원 예약을 유지합니다.") from error
 
+    # 등록 이후 커버만 별도로 확보하며 실패해도 등록 결과는 유지함
+    ensure_registered_cover(new_song)
     # 분석 및 등록 결과 반환
     return {
         "message": "음원 분석 및 등록이 완료되었습니다.",
         "request_id": request_id,
-        "song": new_song
+        "song": song_with_cover(new_song)
     }
 
 # ============================================================
@@ -856,78 +791,46 @@ def get_delete_audio_path(directory: Path, filename: str) -> Path:
     return path
 
 
-def restore_deleted_json(path: Path, content: bytes):
-    # 기존 JSON의 원본 바이트를 임시 파일을 거쳐 복구
-    temp_path = path.with_suffix(path.suffix + ".delete-rollback.tmp")
-    try:
-        temp_path.write_bytes(content)
-        temp_path.replace(path)
-    finally:
-        if temp_path.exists():
-            temp_path.unlink()
-
-
-def commit_deletion(json_updates, audio_paths):
-    # 호출부에서 data_lock을 획득한 상태로 실행해야 함
-    # 삭제 실패에 대비한 일시적 메모리 백업이며, 별도 보관 파일은 만들지 않음
-    json_backups = {}
+def commit_deletion(delete_records, audio_paths, cover_paths=()):
+    # DB 트랜잭션 실패 시 삭제한 음원을 복원함 (단일 프로세스, 정상 예외 처리 범위)
     audio_backups = {}
     missing_files = []
-    saved_paths = []
     deleted_paths = []
-
     try:
-        # 모든 삭제 대상의 읽기 가능 여부를 변경 전에 확인
-        for path, _ in json_updates:
-            json_backups[path] = path.read_bytes()
-
-        for path in dict.fromkeys(audio_paths):
+        for path in dict.fromkeys([*audio_paths, *cover_paths]):
             try:
                 audio_backups[path] = path.read_bytes()
             except FileNotFoundError:
-                missing_files.append(str(path.relative_to(PROJECT_DIR).as_posix()))
+                missing_files.append(path)
 
-        # JSON을 먼저 갱신하고 실제 음원을 삭제
-        for path, data in json_updates:
-            save_json(path, data)
-            saved_paths.append(path)
-
-        for path in audio_backups:
-            path.unlink()
-            deleted_paths.append(path)
-
+        with database_manager.transaction(DB_PATH) as db:
+            delete_records(db)
+            for path in audio_backups:
+                path.unlink()
+                deleted_paths.append(path)
     except Exception as error:
-        # 일부 작업 실패 시 이미 변경된 데이터와 삭제된 음원을 복구 시도
         rollback_errors = []
         for path in reversed(deleted_paths):
             try:
-                # 외부에서 새로 생성한 파일은 덮어쓰지 않음
                 with path.open("xb") as file:
                     file.write(audio_backups[path])
             except Exception as rollback_error:
                 rollback_errors.append(f"{path.name}: {rollback_error}")
-
-        for path in reversed(saved_paths):
-            try:
-                restore_deleted_json(path, json_backups[path])
-            except Exception as rollback_error:
-                rollback_errors.append(f"{path.name}: {rollback_error}")
-
         reason = error.detail if isinstance(error, HTTPException) else str(error)
         if rollback_errors:
-            detail = (
-                f"삭제 실패 및 일부 복구 실패: {reason}. "
-                f"수동 정합성 확인 필요: {'; '.join(rollback_errors)}"
-            )
+            detail = (f"삭제 실패 및 일부 복구 실패: {reason}. "
+                      f"수동 정합성 확인 필요: {'; '.join(rollback_errors)}")
         else:
             detail = f"삭제 실패: {reason}. 완료된 변경 사항을 복구했습니다."
+        if isinstance(error, HTTPException) and not rollback_errors:
+            raise error
         raise HTTPException(status_code=500, detail=detail) from error
 
     return {
-        "deleted_audio_files": [
-            path.relative_to(PROJECT_DIR).as_posix() for path in deleted_paths
-        ],
-        "missing_audio_files": missing_files
+        "deleted_audio_files": [path.relative_to(PROJECT_DIR).as_posix() for path in deleted_paths if path in audio_paths],
+        "missing_audio_files": [path.relative_to(PROJECT_DIR).as_posix() for path in missing_files if path in audio_paths],
+        **({"deleted_cover_files": [path.relative_to(PROJECT_DIR).as_posix() for path in deleted_paths if path in cover_paths],
+            "missing_cover_files": [path.relative_to(PROJECT_DIR).as_posix() for path in missing_files if path in cover_paths]} if cover_paths else {})
     }
 
 
@@ -940,7 +843,8 @@ async def delete_music_request(request_id: str):
     validate_delete_id(request_id, "request_")
 
     with data_lock:
-        requests_data = load_json(REQUESTS_JSON_PATH, "requests")
+        guard_auto_request(request_id)
+        requests_data = load_requests()
         targets = [
             item for item in requests_data["requests"]
             if item.get("request_id") == request_id
@@ -959,18 +863,18 @@ async def delete_music_request(request_id: str):
             raise HTTPException(status_code=409, detail="현재 상태에서는 요청을 삭제할 수 없습니다.")
 
         validate_delete_counters([request_id], [])
-        songs_data = load_json(SONGS_JSON_PATH, "songs")
+        songs_data = load_songs()
         reserved = get_reserved_audio(target, requests_data, songs_data, required=False)
         audio_paths = [reserved[2]] if reserved is not None else []
 
-        # 다른 요청 데이터와 카운터는 그대로 유지
-        requests_data["requests"] = [
-            item for item in requests_data["requests"]
-            if item.get("request_id") != request_id
-        ]
-        result = commit_deletion(
-            [(REQUESTS_JSON_PATH, requests_data)], audio_paths
-        )
+        # 검증 당시 요청 상태가 유지된 경우만 해당 행을 삭제함
+        def delete_records(db):
+            current = get_target_request(load_requests(db), request_id)
+            if current != target:
+                raise HTTPException(status_code=409, detail="요청 상태가 변경되었습니다.")
+            db.execute("DELETE FROM requests WHERE request_id = ?", (request_id,))
+
+        result = commit_deletion(delete_records, audio_paths)
 
     return {
         "message": "음원 등록 요청이 영구 삭제되었습니다.",
@@ -988,80 +892,121 @@ async def delete_song(song_id: str):
     validate_delete_id(song_id, "song_")
 
     with data_lock:
-        songs_data = load_json(SONGS_JSON_PATH, "songs")
-        requests_data = load_json(REQUESTS_JSON_PATH, "requests")
-        playlists_data = load_json(PLAYLISTS_JSON_PATH, "playlists")
+        return delete_song_locked(song_id)
 
-        targets = [item for item in songs_data["songs"] if item.get("id") == song_id]
-        if not targets:
-            raise HTTPException(status_code=404, detail="해당 등록 음원을 찾을 수 없습니다.")
-        if len(targets) != 1:
-            raise HTTPException(status_code=500, detail="중복 곡 ID가 존재합니다. 삭제를 중단합니다.")
 
-        target = targets[0]
-        linked_requests = [
-            item for item in requests_data["requests"] if item.get("song_id") == song_id
-        ]
-        if any(item.get("status") == "analyzing" for item in linked_requests):
-            raise HTTPException(status_code=409, detail="분석 중인 요청과 연결된 곡은 삭제할 수 없습니다.")
-        if any(item.get("status") != "registered" for item in linked_requests):
-            raise HTTPException(status_code=500, detail="연결된 요청의 상태가 올바르지 않습니다.")
+def delete_song_locked(song_id: str, *, missing_only=False):
+    # 호출자는 data_lock을 보유해야 한다.
+    if reanalysis_active(song_id):
+        raise HTTPException(status_code=409, detail="재분석 중인 음원은 삭제할 수 없습니다.")
+    songs_data = load_songs()
+    requests_data = load_requests()
+    playlists_data = load_playlists()
 
-        request_ids = [item.get("request_id") for item in linked_requests]
-        validate_delete_counters(request_ids, [song_id])
-        for request_id in request_ids:
-            if sum(item.get("request_id") == request_id for item in requests_data["requests"]) != 1:
-                raise HTTPException(status_code=500, detail="중복 요청 ID가 존재합니다. 삭제를 중단합니다.")
+    targets = [item for item in songs_data["songs"] if item.get("id") == song_id]
+    if not targets:
+        raise HTTPException(status_code=404, detail="해당 등록 음원을 찾을 수 없습니다.")
+    if len(targets) != 1:
+        raise HTTPException(status_code=500, detail="중복 곡 ID가 존재합니다. 삭제를 중단합니다.")
 
-        # 곡에 기록된 실제 파일명만 삭제하며 다른 곡의 파일은 보호
-        audio_info = target.get("audio")
-        filename = audio_info.get("filename") if isinstance(audio_info, dict) else None
-        audio_path = get_delete_audio_path(AUDIO_DIR, filename)
-        if not filename.startswith(f"{song_id}_"):
-            raise HTTPException(status_code=500, detail="곡 ID와 음원 파일명이 일치하지 않습니다.")
-        for item in songs_data["songs"]:
-            if item is target:
-                continue
-            other_audio = item.get("audio")
-            other_filename = other_audio.get("filename") if isinstance(other_audio, dict) else None
-            if isinstance(other_filename, str) and other_filename.casefold() == filename.casefold():
-                raise HTTPException(status_code=409, detail="다른 곡과 공유하는 음원 파일은 삭제할 수 없습니다.")
+    target = targets[0]
+    linked_requests = [
+        item for item in requests_data["requests"] if item.get("song_id") == song_id
+    ]
+    if any(item.get("status") == "analyzing" for item in linked_requests):
+        raise HTTPException(status_code=409, detail="분석 중인 요청과 연결된 곡은 삭제할 수 없습니다.")
+    if any(item.get("status") != "registered" for item in linked_requests):
+        raise HTTPException(status_code=500, detail="연결된 요청의 상태가 올바르지 않습니다.")
 
-        # 등록곡과 충돌하는 미등록 예약이 있으면 삭제를 중단
-        if any(item.get("reserved_song_id") == song_id or (
-            isinstance(item.get("audio_filename"), str)
-            and item["audio_filename"].casefold() == filename.casefold()
-        ) for item in requests_data["requests"]):
-            raise HTTPException(status_code=409, detail="다른 요청의 예약 정보와 충돌하는 음원은 삭제할 수 없습니다.")
-        audio_paths = [audio_path]
+    request_ids = [item.get("request_id") for item in linked_requests]
+    if missing_only and any(rid in active_auto_requests for rid in request_ids):
+        raise HTTPException(status_code=409, detail="자동 처리 중인 요청은 정리할 수 없습니다.")
+    validate_delete_counters(request_ids, [song_id])
+    for request_id in request_ids:
+        if sum(item.get("request_id") == request_id for item in requests_data["requests"]) != 1:
+            raise HTTPException(status_code=500, detail="중복 요청 ID가 존재합니다. 삭제를 중단합니다.")
 
-        # 모든 플레이리스트에서 해당 곡 참조만 제거하고 기존 순서는 유지
-        updated_playlists = []
-        for playlist in playlists_data["playlists"]:
-            if not isinstance(playlist, dict) or not isinstance(playlist.get("song_ids"), list):
-                raise HTTPException(status_code=500, detail="플레이리스트의 song_ids 형식이 올바르지 않습니다.")
-            old_ids = playlist["song_ids"]
-            new_ids = [item for item in old_ids if item != song_id]
-            if len(old_ids) != len(new_ids):
-                playlist["song_ids"] = new_ids
-                updated_playlists.append({
-                    "playlist_id": playlist.get("id"),
-                    "removed_count": len(old_ids) - len(new_ids)
-                })
+    # 곡에 기록된 실제 파일명만 삭제하며 다른 곡의 파일은 보호
+    audio_info = target.get("audio")
+    filename = audio_info.get("filename") if isinstance(audio_info, dict) else None
+    audio_path = get_delete_audio_path(AUDIO_DIR, filename)
+    if not filename.startswith(f"{song_id}_"):
+        raise HTTPException(status_code=500, detail="곡 ID와 음원 파일명이 일치하지 않습니다.")
+    for item in songs_data["songs"]:
+        if item is target:
+            continue
+        other_audio = item.get("audio")
+        other_filename = other_audio.get("filename") if isinstance(other_audio, dict) else None
+        if isinstance(other_filename, str) and other_filename.casefold() == filename.casefold():
+            raise HTTPException(status_code=409, detail="다른 곡과 공유하는 음원 파일은 삭제할 수 없습니다.")
 
-        songs_data["songs"] = [item for item in songs_data["songs"] if item.get("id") != song_id]
-        requests_data["requests"] = [
-            item for item in requests_data["requests"] if item.get("song_id") != song_id
-        ]
+    # 등록곡과 충돌하는 미등록 예약이 있으면 삭제를 중단
+    if any(item.get("reserved_song_id") == song_id or (
+        isinstance(item.get("audio_filename"), str)
+        and item["audio_filename"].casefold() == filename.casefold()
+    ) for item in requests_data["requests"]):
+        raise HTTPException(status_code=409, detail="다른 요청의 예약 정보와 충돌하는 음원은 삭제할 수 없습니다.")
+    audio_paths = [audio_path]
+    try:
+        image_path = cover_manager.cover_path(PROJECT_DIR, song_id)
+    except (cover_manager.CoverError, OSError, RuntimeError) as error:
+        raise HTTPException(status_code=500, detail="커버 이미지 경로 오류") from error
 
-        # 변경된 JSON만 저장하며 ID 카운터는 수정하지 않음
-        json_updates = [(SONGS_JSON_PATH, songs_data)]
-        if linked_requests:
-            json_updates.append((REQUESTS_JSON_PATH, requests_data))
-        if updated_playlists:
-            json_updates.append((PLAYLISTS_JSON_PATH, playlists_data))
+    # 모든 플레이리스트에서 해당 곡 참조만 제거하고 기존 순서는 유지
+    updated_playlists = []
+    for playlist in playlists_data["playlists"]:
+        if not isinstance(playlist, dict) or not isinstance(playlist.get("song_ids"), list):
+            raise HTTPException(status_code=500, detail="플레이리스트의 song_ids 형식이 올바르지 않습니다.")
+        old_ids = playlist["song_ids"]
+        new_ids = [item for item in old_ids if item != song_id]
+        if len(old_ids) != len(new_ids):
+            playlist["song_ids"] = new_ids
+            updated_playlists.append({
+                "playlist_id": playlist.get("id"),
+                "removed_count": len(old_ids) - len(new_ids)
+            })
 
-        result = commit_deletion(json_updates, audio_paths)
+    # 화면에서 직접 삭제하는 기존 정책은 유지하고, 실제 파일이 사라진 경우만 이력까지 정리한다.
+    def delete_records(db):
+        if not missing_only and db.execute("""SELECT 1 FROM playback_items WHERE song_id = ? AND
+                      (status != 'WAITING' OR started_at IS NOT NULL OR playlist_id IS NULL) LIMIT 1""", (song_id,)).fetchone():
+            raise HTTPException(status_code=409, detail="현재 재생 중이거나 재생 이력이 있는 곡은 삭제할 수 없습니다.")
+        queue_playlists = {row[0] for row in db.execute('SELECT playlist_id FROM playback_items WHERE song_id=?', (song_id,)) if row[0] is not None}
+        queue_playlists.update(playlist['playlist_id'] for playlist in updated_playlists)
+        before = {}
+        modes = {}
+        if missing_only:
+            # 트랜잭션 안에서 다시 확인하여 복원된 음원은 정리하지 않는다.
+            if not confirmed_missing_audio(target):
+                raise HTTPException(status_code=409, detail="음원 누락 상태가 변경되었습니다.")
+            # 이전 재생 탐색 경로에만 남은 참조까지 제거한다.
+            for row in db.execute('SELECT playlist_id FROM playback_state'):
+                state = playback_state.load(db, row[0])
+                if any(song_id in state[k] for k in ('navigation', 'cycle_song_ids', 'cycle_consumed')) or song_id in state['settings'].get('_rotation_locks', []):
+                    queue_playlists.add(row[0])
+            for pid in queue_playlists:
+                before[pid] = playback_manager._snapshot(db, pid)
+                modes[pid] = playback_state._legacy_mode(db, pid)
+            # 대기곡은 기존 동기화에서 순번을 유지하며 제거하고, 현재곡 및 종료 이력은 먼저 삭제한다.
+            db.execute("DELETE FROM playback_items WHERE song_id=? AND (status!='WAITING' OR playlist_id IS NULL)", (song_id,))
+        db.execute('DELETE FROM playlist_songs WHERE song_id=?', (song_id,))
+        for playlist in updated_playlists:
+            data_repository.compact_playlist(db, playlist["playlist_id"], datetime.now().isoformat(timespec="seconds"))
+        for pid in queue_playlists:
+            if missing_only and playback_state.load(db, pid) is not None:
+                eligible, _ = playback_eligibility(db, pid)
+                playback_state.sync_after_missing_song(db, pid, song_id, eligible, before[pid])
+            else:
+                sync_playback_membership(db, pid, modes.get(pid))
+        data_repository.delete_song(db, song_id)
+
+    if missing_only:
+        # 외부에서 복원된 음원을 자동 정리 과정에서 삭제하지 않는다.
+        if not confirmed_missing_audio(target):
+            raise HTTPException(status_code=409, detail="음원 누락 상태가 변경되었습니다.")
+        result = commit_deletion(delete_records, [], [image_path])
+    else:
+        result = commit_deletion(delete_records, audio_paths, [image_path])
 
     return {
         "message": "등록 음원 및 관련 데이터가 영구 삭제되었습니다.",
@@ -1072,6 +1017,683 @@ async def delete_song(song_id: str):
     }
 
 
+def confirmed_missing_audio(song):
+    # 폴더 접근 실패, 파일명 변경 후보, 링크 및 비정상 파일은 삭제로 판단하지 않는다.
+    filename = song.get('audio', {}).get('filename')
+    try:
+        path = get_delete_audio_path(AUDIO_DIR, filename)
+        if not filename.startswith(song['id'] + '_'):
+            return False
+        if AUDIO_DIR.is_symlink() or not stat.S_ISDIR(AUDIO_DIR.stat().st_mode):
+            return False
+        names = [entry.name.casefold() for entry in AUDIO_DIR.iterdir()]
+        if filename.casefold() in names or any(name.startswith(song['id'].casefold() + '_') for name in names):
+            return False
+        try:
+            path.stat()
+            return False
+        except FileNotFoundError:
+            # 검사 도중 폴더가 사라진 경우도 보호한다.
+            return stat.S_ISDIR(AUDIO_DIR.stat().st_mode)
+    except (OSError, RuntimeError):
+        return False
+
+
+def reconcile_missing_audio_locked():
+    # 실제 파일 누락이 확인되면 기존 삭제 함수로 등록 및 재생 참조를 정리한다.
+    logger = logging.getLogger(__name__)
+    for song in load_songs()['songs']:
+        sid = song['id']
+        try:
+            if reanalysis_active(sid) or not confirmed_missing_audio(song):
+                continue
+            delete_song_locked(sid, missing_only=True)
+            logger.info('누락 음원 자동 정리: %s', sid)
+        except HTTPException as error:
+            logger.warning('누락 음원 자동 정리 보류: %s (%s)', sid, error.detail)
+
+
+
+# ============================================================
+# 단일 플레이리스트 및 자동 음원 신청
+# ============================================================
+
+class PlaylistSongRequest(BaseModel):
+    song_id: str = Field(min_length=1, max_length=100)
+
+
+class PlaylistPositionRequest(BaseModel):
+    position: StrictInt = Field(ge=1, le=9223372036854775807)
+
+
+class PlaylistOrderRequest(BaseModel):
+    item_ids: list[StrictInt]
+
+
+@app.exception_handler(playlist_manager.PlaylistError)
+async def playlist_error_handler(request: Request, error: playlist_manager.PlaylistError):
+    if isinstance(error, playlist_manager.PlaylistNotFoundError):
+        status = 404
+    elif isinstance(error, playlist_manager.PlaylistDuplicateError):
+        status = 409
+    else:
+        status = 400
+    return JSONResponse(status_code=status, content={"detail": str(error)})
+
+
+@app.exception_handler(playlist_manager.PlaylistDataError)
+async def playlist_data_error_handler(request: Request, error: playlist_manager.PlaylistDataError):
+    return JSONResponse(status_code=500, content={"detail": str(error)})
+
+
+def source_key(url):
+    # 호스트와 추적 파라미터가 달라도 유튜브 동영상 ID가 같으면 동일 음원으로 판단함
+    if url == TEST_AUDIO_URL:
+        return ('local', url)
+    try:
+        normalized = normalize_youtube_url(url)
+        return ('youtube', parse_qs(urlparse(normalized).query)['v'][0])
+    except UnsupportedAudioSource:
+        # 기존 수동 등록 주소는 문자열이 같을 때만 동일하게 취급함
+        return ('legacy', url) if url else None
+
+
+def default_playlist_id():
+    return playlist_manager.get_or_create_default_playlist(db_path=DB_PATH)['id']
+
+
+def ensure_not_on_playlist(playlist_id, key, db):
+    if key is None:
+        return
+    for row in db.execute("""SELECT s.source_url FROM playlist_songs p JOIN songs s ON s.song_id = p.song_id
+                            WHERE p.playlist_id = ?""", (playlist_id,)):
+        if source_key(row['source_url']) == key:
+            raise HTTPException(status_code=409, detail="이미 플레이리스트에 수록된 음원입니다.")
+
+
+def guard_auto_request(request_id, *, check_source=False):
+    # 호출부는 data_lock을 확보해야 함. 자동 작업 자신만 예약된 요청을 처리할 수 있음
+    if auto_worker_request.get() == request_id:
+        return
+    if request_id in active_auto_requests:
+        raise HTTPException(status_code=409, detail="자동 처리 중인 요청입니다.")
+    if check_source:
+        # 기존 수동 API도 같은 영상의 자동 작업과 동시에 등록하지 못하도록 차단함
+        with database_manager.transaction(DB_PATH, immediate=False) as db:
+            target = db.execute('SELECT source_url FROM requests WHERE request_id = ?', (request_id,)).fetchone()
+            if target is None:
+                return
+            key = source_key(target['source_url'])
+            rows = db.execute("SELECT request_id,source_url,status FROM requests WHERE auto_process = 1 AND status != 'registered'")
+            if any(row['request_id'] != request_id and source_key(row['source_url']) == key and
+                   (row['request_id'] in active_auto_requests or row['status'] in ('importing', 'analyzing')) for row in rows):
+                raise HTTPException(status_code=409, detail="동일 음원이 자동 처리 중입니다.")
+
+
+def playable(song):
+    if not song.get('analysis', {}).get('analyzed'):
+        return False
+    try:
+        get_playable_audio_path(song)
+    except HTTPException:
+        return False
+    return True
+
+
+def new_request_record(title, artist, url):
+    return {"request_id": generate_id([], "request_id", "request_"), "title": title, "artist": artist,
+            "source_url": url, "status": "received", "requested_at": datetime.now().isoformat(timespec="seconds"),
+            "completed_at": None, "song_id": None, "reserved_song_id": None, "audio_filename": None}
+
+
+def submit_auto_request(title, artist, source_url, background_tasks):
+    # 신규 자동 신청은 기존 다운로드 모듈의 허용 주소만 받음
+    try:
+        validate_download_source(source_url)
+    except UnsupportedAudioSource as error:
+        raise HTTPException(status_code=422, detail=str(error)) from error
+    key = source_key(source_url)
+    with data_lock:
+        playlist_id = default_playlist_id()
+        with database_manager.transaction(DB_PATH, immediate=False) as db:
+            ensure_not_on_playlist(playlist_id, key, db)
+            pending = [dict(row) for row in db.execute("SELECT * FROM requests WHERE status != 'registered' ORDER BY rowid")
+                       if source_key(row['source_url']) == key]
+            candidates = [song for song in load_songs(db)['songs'] if source_key(song['source_url']) == key]
+        if any(row['request_id'] in active_auto_requests or row['status'] in ('importing', 'analyzing') for row in pending):
+            raise HTTPException(status_code=409, detail="이미 다운로드 또는 분석 중인 음원입니다.")
+        automatic = [row for row in pending if row['auto_process']]
+        if len(automatic) > 1:
+            raise HTTPException(status_code=409, detail="동일 음원의 자동 신청이 여러 건입니다. 요청 내역을 확인하세요.")
+        # 실패한 자동 신청은 기존 예약 파일과 ID를 보존하여 재시도함
+        if automatic:
+            if candidates:
+                raise HTTPException(status_code=409, detail="기존 등록 음원과 미완료 자동 신청이 함께 존재합니다. 미완료 신청을 삭제한 뒤 보관 음원을 추가하세요.")
+            rid = automatic[0]['request_id']
+            with database_manager.transaction(DB_PATH) as db:
+                db.execute('UPDATE requests SET processing_error = NULL WHERE request_id = ?', (rid,))
+                request = get_target_request(load_requests(db), rid)
+        elif candidates:
+            # 과거 중복 등록 데이터는 임의로 삭제하지 않고 재생 가능한 첫 번째 음원만 재활용함
+            song = next((item for item in candidates if playable(item)), None)
+            if song is None:
+                raise HTTPException(status_code=409, detail="기존 음원의 MP3 또는 분석 정보가 누락되었습니다. 관리자 확인이 필요합니다.")
+            request = new_request_record(title, artist, source_url)
+            request.update(status='registered', song_id=song['id'], completed_at=datetime.now().isoformat(timespec='seconds'))
+            with database_manager.transaction(DB_PATH) as db:
+                ensure_not_on_playlist(playlist_id, key, db)
+                data_repository.insert_request(db, request)
+                db.execute('UPDATE requests SET auto_process = 1 WHERE request_id = ?', (request['request_id'],))
+                playlist_manager.add_song_in_transaction(db, playlist_id, song['id'])
+                sync_playback_membership(db, playlist_id)
+            return {"message": "기존 음원을 재활용하여 플레이리스트에 추가했습니다.", "request": request,
+                    "reused": True, "processing": False}
+        else:
+            request = new_request_record(title, artist, source_url)
+            rid = request['request_id']
+            with database_manager.transaction(DB_PATH) as db:
+                data_repository.insert_request(db, request)
+                db.execute('UPDATE requests SET auto_process = 1 WHERE request_id = ?', (rid,))
+        # 응답 전 예약을 기록하여 동시 신청과 수동 API의 경쟁을 차단함
+        active_auto_requests.add(rid)
+        background_tasks.add_task(process_auto_request, rid)
+        return {"message": "음원 신청이 접수되었습니다. 다운로드 및 분석을 진행합니다.", "request": request,
+                "reused": False, "processing": True}
+
+
+async def process_auto_request(request_id):
+    # 기존 다운로드 및 분석 함수를 그대로 사용하며, 예약 파일이 있으면 분석만 재시도함
+    token = auto_worker_request.set(request_id)
+    try:
+        with data_lock:
+            requests = load_requests()
+            target = get_target_request(requests, request_id)
+            reserved = get_reserved_audio(target, requests, load_songs(), required=False)
+            has_file = reserved is not None and reserved[2].is_file()
+        if has_file:
+            await run_in_threadpool(analyze_reserved_music, request_id)
+        else:
+            await download_music_request(request_id)
+    except Exception as error:
+        # 내부 경로와 외부 프로그램 출력은 사용자에게 노출하지 않음
+        code = error.status_code if isinstance(error, HTTPException) else 500
+        with data_lock, database_manager.transaction(DB_PATH) as db:
+            db.execute("""UPDATE requests SET status = CASE WHEN status IN ('importing','analyzing') THEN 'waiting_audio' ELSE status END,
+                          processing_error = ? WHERE request_id = ? AND status != 'registered'""",
+                       (f'음원 처리 실패 (HTTP {code}). 동일 URL로 다시 신청하여 재시도할 수 있습니다.', request_id))
+    finally:
+        with data_lock:
+            active_auto_requests.discard(request_id)
+        auto_worker_request.reset(token)
+
+
+def pending_auto_requests():
+    # 기존 수동 신청은 현재 플레이리스트의 처리 목록에 포함하지 않음
+    with database_manager.transaction(DB_PATH, immediate=False) as db:
+        rows = db.execute("""SELECT request_id,title,artist,source_url,status,requested_at,processing_error
+                             FROM requests WHERE auto_process = 1 AND status != 'registered' ORDER BY rowid""").fetchall()
+    result = []
+    for row in rows:
+        item = dict(row)
+        if row['request_id'] in active_auto_requests or row['status'] in ('importing','analyzing'):
+            state = 'analyzing' if row['status'] == 'analyzing' else 'downloading' if row['status'] == 'importing' else 'queued'
+        else:
+            state = 'failed'
+        item['processing_state'] = state
+        result.append(item)
+    return result
+
+
+@app.get('/api/playlist')
+async def get_default_playlist(response: Response):
+    with data_lock:
+        reconcile_missing_audio_locked()
+        playlist = playlist_manager.get_or_create_default_playlist(db_path=DB_PATH)
+        pending = pending_auto_requests()
+    response.headers['Cache-Control'] = 'no-store'
+    return {"playlist": playlist_with_covers(playlist), "pending_requests": pending}
+
+
+@app.get('/api/playlist/available')
+async def get_available_playlist_songs(response: Response):
+    with data_lock:
+        reconcile_missing_audio_locked()
+        playlist_id = default_playlist_id()
+        available = playlist_manager.get_available_songs(playlist_id, db_path=DB_PATH)
+        songs = {song['id']: song for song in load_songs()['songs']}
+        playlist = playlist_manager.get_playlist(playlist_id, db_path=DB_PATH)
+        occupied = {source_key(songs[sid]['source_url']) for sid in playlist['song_ids']}
+        occupied.discard(None)
+        # 처리 중인 자동 신청과 보관 음원이 동시에 추가되지 않도록 목록에서도 제외함
+        occupied.update(source_key(row['source_url']) for row in pending_auto_requests() if row['processing_state'] != 'failed')
+        result = []
+        unavailable = []
+        for item in available['songs']:
+            key = source_key(item['source_url'])
+            if not playable(songs[item['id']]):
+                unavailable.append({**song_with_cover(item), 'audio_available': False})
+                continue
+            if key in occupied:
+                continue
+            result.append(song_with_cover(item))
+            if key is not None:
+                occupied.add(key)
+    response.headers['Cache-Control'] = 'no-store'
+    return {"version": 1, "total": len(result), "songs": result, "unavailable_songs": unavailable}
+
+
+@app.post('/api/playlist/restore-all')
+def restore_all_playlist_songs(response: Response):
+    # 보관곡 조회와 동일한 기준을 사용하고, 일괄 복원 및 대기열 동기화를 한 트랜잭션으로 처리함
+    with data_lock:
+        playlist_id = default_playlist_id()
+        pending_keys = {source_key(row['source_url']) for row in pending_auto_requests()
+                        if row['processing_state'] != 'failed'}
+        restored = []
+        with database_manager.transaction(DB_PATH) as db:
+            songs = {song['id']: song for song in load_songs(db)['songs']}
+            members = {row['song_id'] for row in db.execute(
+                'SELECT song_id FROM playlist_songs WHERE playlist_id=?', (playlist_id,))}
+            occupied = {source_key(songs[sid]['source_url']) for sid in members} | pending_keys
+            occupied.discard(None)
+            candidates = db.execute("""SELECT s.song_id FROM songs s JOIN audio_analysis a
+                ON a.song_id=s.song_id AND a.analyzed=1 ORDER BY s.rowid""").fetchall()
+            for row in candidates:
+                sid = row['song_id']
+                song = songs[sid]
+                key = source_key(song['source_url'])
+                if sid in members or key in occupied or not playable(song):
+                    continue
+                playlist_manager.add_song_in_transaction(db, playlist_id, sid)
+                restored.append(sid)
+                if key is not None:
+                    occupied.add(key)
+            if restored:
+                sync_playback_membership(db, playlist_id)
+        playlist = playlist_with_covers(playlist_manager.get_playlist(playlist_id, db_path=DB_PATH))
+    response.headers['Cache-Control'] = 'no-store'
+    return {'restored_count': len(restored), 'restored_song_ids': restored, 'playlist': playlist}
+
+
+@app.post('/api/playlist/songs', status_code=201)
+async def add_default_playlist_song(request: PlaylistSongRequest):
+    with data_lock:
+        playlist_id = default_playlist_id()
+        song = find_registered_song(request.song_id)
+        if not playable(song):
+            raise HTTPException(status_code=409, detail="분석 정보 또는 실제 MP3 파일을 사용할 수 없습니다.")
+        key = source_key(song['source_url'])
+        if key is not None and any(source_key(row['source_url']) == key and row['processing_state'] != 'failed' for row in pending_auto_requests()):
+            raise HTTPException(status_code=409, detail="자동 처리 중인 음원입니다.")
+        with database_manager.transaction(DB_PATH) as db:
+            ensure_not_on_playlist(playlist_id, key, db)
+            playlist_manager.add_song_in_transaction(db, playlist_id, song['id'])
+            sync_playback_membership(db, playlist_id)
+        return {"playlist": playlist_with_covers(playlist_manager.get_playlist(playlist_id, db_path=DB_PATH))}
+
+
+@app.delete('/api/playlist/songs/{item_id}')
+async def remove_default_playlist_song(item_id: int):
+    with data_lock:
+        playlist_id = default_playlist_id()
+        with database_manager.transaction(DB_PATH) as db:
+            playlist = playlist_manager.remove_song_in_transaction(db, playlist_id, item_id)
+            sync_playback_membership(db, playlist_id)
+    return {"playlist": playlist_with_covers(playlist)}
+
+
+@app.patch('/api/playlist/songs/{item_id}/position')
+async def move_default_playlist_song(item_id: int, request: PlaylistPositionRequest):
+    with data_lock:
+        playlist = playlist_manager.move_song(default_playlist_id(), item_id, request.position, db_path=DB_PATH)
+    return {"playlist": playlist_with_covers(playlist)}
+
+
+@app.put('/api/playlist/order')
+async def reorder_default_playlist(request: PlaylistOrderRequest):
+    with data_lock:
+        playlist = playlist_manager.reorder_songs(default_playlist_id(), request.item_ids, db_path=DB_PATH)
+    return {"playlist": playlist_with_covers(playlist)}
+
+
+# ============================================================
+# 재생 대기열 및 재생 이벤트 API
+# ============================================================
+
+class PlaybackSyncRequest(BaseModel):
+    playback_mode: Literal['A', 'B', 'C'] | None = None
+
+
+class PlaybackIdentityRequest(BaseModel):
+    # SQLite 행 번호가 재사용되어도 과거 요청으로 새 항목을 변경하지 않음
+    playback_id: StrictInt = Field(ge=1, le=9223372036854775807)
+    created_at: str = Field(min_length=1, max_length=64)
+
+
+class PlaybackMoveRequest(BaseModel):
+    expected_revision: StrictInt | None = Field(default=None, ge=1, le=9223372036854775807)
+    position: StrictInt = Field(ge=1, le=9223372036854775807)
+    created_at: str = Field(min_length=1, max_length=64)
+
+
+class PlaybackLockRequest(BaseModel):
+    expected_revision: StrictInt | None = Field(default=None, ge=1, le=9223372036854775807)
+    is_locked: StrictBool
+    created_at: str = Field(min_length=1, max_length=64)
+
+
+class PlaybackStartRequest(PlaybackIdentityRequest, PlaybackSyncRequest):
+    pass
+
+
+class PlaybackFinishRequest(PlaybackIdentityRequest, PlaybackSyncRequest):
+    status: Literal['PLAYED', 'SKIPPED', 'ERROR'] = 'PLAYED'
+
+
+class PlaybackAdvanceRequest(PlaybackFinishRequest):
+    next_playback_id: StrictInt = Field(ge=1, le=9223372036854775807)
+    next_created_at: str = Field(min_length=1, max_length=64)
+
+
+@app.exception_handler(playback_manager.PlaybackError)
+async def playback_error_handler(request: Request, error: playback_manager.PlaybackError):
+    status = (404 if isinstance(error, playback_manager.PlaybackNotFoundError) else
+              409 if isinstance(error, playback_manager.PlaybackConflictError) else 400)
+    return JSONResponse(status_code=status, content={'detail': str(error)})
+
+
+@app.exception_handler(playback_manager.PlaybackDataError)
+async def playback_data_error_handler(request: Request, error: playback_manager.PlaybackDataError):
+    return JSONResponse(status_code=500, content={'detail': str(error)})
+
+
+def playback_eligibility(db, playlist_id):
+    # 원본 분석 JSON 전체를 반복 파싱하지 않고 실제 수록 음원의 파일과 분석 여부만 확인함
+    eligible, unavailable = [], []
+    for row in db.execute('''SELECT s.song_id,s.audio_filename,a.analyzed
+        FROM playlist_songs p JOIN songs s ON s.song_id=p.song_id
+        LEFT JOIN audio_analysis a ON a.song_id=s.song_id
+        WHERE p.playlist_id=? ORDER BY p.position''', (playlist_id,)):
+        song = {'id': row['song_id'], 'audio': {'filename': row['audio_filename']},
+                'analysis': {'analyzed': bool(row['analyzed'])}}
+        (eligible if playable(song) else unavailable).append(row['song_id'])
+    return eligible, unavailable
+
+
+def sync_playback_membership(db, playlist_id, playback_mode=None):
+    # 등록/수록/제거와 대기열 변경이 하나의 트랜잭션에서 확정되도록 함
+    eligible, _ = playback_eligibility(db, playlist_id)
+    return playback_manager.sync_queue_in_transaction(db, playlist_id, playback_mode,
+                                                       eligible_song_ids=eligible)
+
+
+def playback_availability(playlist_id):
+    with database_manager.transaction(DB_PATH, immediate=False) as db:
+        return playback_eligibility(db, playlist_id)
+
+
+def playback_response(state, response):
+    # 대기열은 수록 목록과 별개의 실제 재생 순서임. 수록 항목 ID는 제거 UI 연결용으로 제공함
+    playlist_id = state['playlist_id']
+    with database_manager.transaction(DB_PATH, immediate=False) as db:
+        eligible, unavailable = playback_eligibility(db, playlist_id)
+        managed = playback_state.load(db, playlist_id)
+        control = playback_state.view(db, playlist_id, eligible) if managed is not None else {}
+        expected = set(eligible)
+        if state['current']:
+            expected.discard(state['current']['song_id'])
+        if managed and managed['selected_mode'] == 'C':
+            expected.difference_update(managed['cycle_consumed'])
+        sync_required = expected != {row['song_id'] for row in state['waiting']}
+        items = {row['song_id']: row['item_id'] for row in db.execute(
+            'SELECT song_id,item_id FROM playlist_songs WHERE playlist_id=?', (playlist_id,))}
+        rotation = playback_state.rotation_view(db, playlist_id, eligible)
+        missing = [{**dict(row), 'audio_available': False,
+                    'cover_url': cover_manager.cover_url(row['song_id'])}
+                   for row in db.execute('''SELECT p.song_id,p.item_id AS playlist_item_id,p.position,s.title,s.artist
+                       FROM playlist_songs p JOIN songs s ON s.song_id=p.song_id WHERE p.playlist_id=? ORDER BY p.position''',
+                       (playlist_id,)) if row['song_id'] in unavailable]
+    def decorate(row):
+        if row is None:
+            return None
+        return {**row, 'playlist_item_id': items.get(row['song_id']),
+                'audio_url': f"/api/songs/{row['song_id']}/audio",
+                'cover_url': f"/api/songs/{row['song_id']}/cover"}
+    response.headers['Cache-Control'] = 'no-store'
+    return {**state, **control, 'current': decorate(state['current']),
+            'waiting': [decorate(row) for row in state['waiting']],
+            'unavailable_song_ids': unavailable, 'unavailable_songs': missing, 'rotation': rotation,
+            'sync_required': sync_required}
+
+
+@app.get('/api/playback/queue')
+async def get_playback_queue(response: Response):
+    with data_lock:
+        reconcile_missing_audio_locked()
+        return playback_response(playback_manager.get_queue(default_playlist_id(), db_path=DB_PATH), response)
+
+
+@app.post('/api/playback/sync')
+async def sync_playback_queue(request: PlaybackSyncRequest, response: Response):
+    with data_lock:
+        playlist_id = default_playlist_id()
+        with database_manager.transaction(DB_PATH) as db:
+            state = sync_playback_membership(db, playlist_id, request.playback_mode)
+        return playback_response(state, response)
+
+
+@app.patch('/api/playback/queue/{playback_id}/position')
+async def move_playback_queue_item(playback_id: int, request: PlaybackMoveRequest, response: Response):
+    with data_lock:
+        state = playback_manager.move_waiting(default_playlist_id(), playback_id, request.position,
+                                              expected_created_at=request.created_at, expected_revision=request.expected_revision, db_path=DB_PATH)
+        return playback_response(state, response)
+
+
+class RotationPositionRequest(BaseModel):
+    expected_revision: StrictInt = Field(ge=1, le=9223372036854775807)
+    position: StrictInt = Field(ge=1, le=9223372036854775807)
+
+
+@app.patch('/api/playback/rotation/{song_id}/position')
+def move_rotation_song(song_id: str, request: RotationPositionRequest, response: Response):
+    with data_lock:
+        pid = default_playlist_id()
+        with database_manager.transaction(DB_PATH) as db:
+            eligible, _ = playback_eligibility(db, pid)
+            state = playback_state.move_rotation(db, pid, request.expected_revision, eligible, song_id, request.position)
+        return playback_response(state, response)
+
+
+class RotationLockRequest(BaseModel):
+    expected_revision: StrictInt = Field(ge=1, le=9223372036854775807)
+    is_locked: StrictBool
+
+
+@app.patch('/api/playback/rotation/{song_id}/lock')
+def lock_rotation_song(song_id: str, request: RotationLockRequest, response: Response):
+    with data_lock:
+        pid = default_playlist_id()
+        with database_manager.transaction(DB_PATH) as db:
+            eligible, _ = playback_eligibility(db, pid)
+            state = playback_state.lock_rotation(db, pid, request.expected_revision, eligible, song_id, request.is_locked)
+        return playback_response(state, response)
+
+
+@app.patch('/api/playback/queue/{playback_id}/lock')
+async def lock_playback_queue_item(playback_id: int, request: PlaybackLockRequest, response: Response):
+    with data_lock:
+        state = playback_manager.set_locked(default_playlist_id(), playback_id, request.is_locked,
+                                            expected_created_at=request.created_at, expected_revision=request.expected_revision, db_path=DB_PATH)
+        return playback_response(state, response)
+
+
+@app.post('/api/playback/start')
+async def start_playback(request: PlaybackStartRequest, response: Response):
+    with data_lock:
+        playlist_id = default_playlist_id()
+        eligible, _ = playback_availability(playlist_id)
+        state = playback_manager.start_next(playlist_id, request.playback_mode,
+            expected_playback_id=request.playback_id, expected_created_at=request.created_at,
+            eligible_song_ids=eligible, db_path=DB_PATH)
+        return playback_response(state, response)
+
+
+@app.post('/api/playback/finish')
+async def finish_playback(request: PlaybackFinishRequest, response: Response):
+    with data_lock:
+        playlist_id = default_playlist_id()
+        eligible, _ = playback_availability(playlist_id)
+        state = playback_manager.finish_playback(playlist_id, request.playback_id, request.status,
+            next_mode=request.playback_mode, expected_created_at=request.created_at,
+            eligible_song_ids=eligible, db_path=DB_PATH)
+        return playback_response(state, response)
+
+
+@app.post('/api/playback/advance')
+async def advance_playback(request: PlaybackAdvanceRequest, response: Response):
+    with data_lock:
+        playlist_id = default_playlist_id()
+        eligible, _ = playback_availability(playlist_id)
+        state = playback_manager.advance_playback(playlist_id, request.playback_id, request.next_playback_id,
+            status=request.status, next_mode=request.playback_mode, expected_created_at=request.created_at,
+            next_created_at=request.next_created_at, eligible_song_ids=eligible, db_path=DB_PATH)
+        return playback_response(state, response)
+
+
+# 신규 재생 제어 API는 명시적인 상태 번호 및 현재곡 식별자를 사용한다.
+class PlaybackSettingsRequest(BaseModel):
+    expected_revision: StrictInt = Field(ge=0, le=9223372036854775807)
+    selected_mode: Literal['A', 'B', 'C'] | None = None
+    shuffle_enabled: StrictBool | None = None
+    repeat_mode: Literal['none', 'all', 'one'] | None = None
+
+
+class PlaybackControlRequest(BaseModel):
+    expected_revision: StrictInt = Field(ge=1, le=9223372036854775807)
+    # 재생 중이 아니면 두 값 모두 null을 명시한다.
+    playback_id: StrictInt | None = Field(ge=1, le=9223372036854775807)
+    created_at: str | None = Field(min_length=1, max_length=64)
+
+
+class PlaybackSelectRequest(PlaybackControlRequest):
+    song_id: str = Field(min_length=1, max_length=64)
+    target_playback_id: StrictInt | None = Field(default=None, ge=1, le=9223372036854775807)
+    target_created_at: str | None = Field(default=None, min_length=1, max_length=64)
+
+
+class PlaybackNextRequest(PlaybackControlRequest):
+    natural: StrictBool = False
+    status: Literal['PLAYED', 'SKIPPED', 'ERROR'] | None = None
+    next_playback_id: StrictInt | None = Field(default=None, ge=1, le=9223372036854775807)
+    next_created_at: str | None = Field(default=None, min_length=1, max_length=64)
+
+
+@app.get('/api/playback/settings')
+def get_playback_settings(response: Response):
+    with data_lock:
+        reconcile_missing_audio_locked()
+        pid = default_playlist_id()
+        with database_manager.transaction(DB_PATH, immediate=False) as db:
+            eligible, _ = playback_eligibility(db, pid)
+            result = playback_state.view(db, pid, eligible)
+    response.headers['Cache-Control'] = 'no-store'
+    return result
+
+
+@app.patch('/api/playback/settings')
+def change_playback_settings(request: PlaybackSettingsRequest, response: Response):
+    with data_lock:
+        pid = default_playlist_id()
+        with database_manager.transaction(DB_PATH) as db:
+            eligible, _ = playback_eligibility(db, pid)
+            state = playback_state.configure(db, pid, request.expected_revision, eligible,
+                selected_mode=request.selected_mode, shuffle_enabled=request.shuffle_enabled, repeat_mode=request.repeat_mode)
+        return playback_response(state, response)
+
+
+@app.post('/api/playback/select')
+def select_playback_song(request: PlaybackSelectRequest, response: Response):
+    with data_lock:
+        pid = default_playlist_id()
+        with database_manager.transaction(DB_PATH) as db:
+            eligible, _ = playback_eligibility(db, pid)
+            state = playback_state.select(db, pid, request.expected_revision, eligible,
+                song_id=request.song_id, playback_id=request.playback_id, created_at=request.created_at,
+                target_playback_id=request.target_playback_id, target_created_at=request.target_created_at)
+        return playback_response(state, response)
+
+
+@app.post('/api/playback/previous')
+def previous_playback_song(request: PlaybackControlRequest, response: Response):
+    with data_lock:
+        pid = default_playlist_id()
+        with database_manager.transaction(DB_PATH) as db:
+            eligible, _ = playback_eligibility(db, pid)
+            state = playback_state.previous(db, pid, request.expected_revision, eligible,
+                playback_id=request.playback_id, created_at=request.created_at)
+        return playback_response(state, response)
+
+
+@app.post('/api/playback/next')
+def next_playback_song(request: PlaybackNextRequest, response: Response):
+    with data_lock:
+        pid = default_playlist_id()
+        with database_manager.transaction(DB_PATH) as db:
+            eligible, _ = playback_eligibility(db, pid)
+            state = playback_state.advance(db, pid, request.expected_revision, eligible,
+                playback_id=request.playback_id, created_at=request.created_at, natural=request.natural,
+                status=request.status, expected_next_id=request.next_playback_id, expected_next_at=request.next_created_at)
+        return playback_response(state, response)
+
+
+@app.post('/api/playback/restart')
+def restart_playback_cycle(request: PlaybackControlRequest, response: Response):
+    with data_lock:
+        pid = default_playlist_id()
+        with database_manager.transaction(DB_PATH) as db:
+            eligible, _ = playback_eligibility(db, pid)
+            state = playback_state.restart(db, pid, request.expected_revision, eligible,
+                playback_id=request.playback_id, created_at=request.created_at)
+        return playback_response(state, response)
+
+
+@app.get('/api/playback/history')
+async def get_playback_history(response: Response):
+    with data_lock:
+        reconcile_missing_audio_locked()
+        playlist_id = default_playlist_id()
+        history = playback_manager.get_history(playlist_id, db_path=DB_PATH)
+    response.headers['Cache-Control'] = 'no-store'
+    return {'playlist_id': playlist_id, 'total': len(history), 'history': history}
+
+
+@app.get('/api/playback/snapshot')
+async def get_playback_snapshot(response: Response):
+    # 독립 재생용 데이터의 기반 규격. 이 응답 자체가 오프라인 음원 배포를 의미하지는 않음
+    with data_lock:
+        reconcile_missing_audio_locked()
+        playlist_id = default_playlist_id()
+        state = playback_response(playback_manager.get_queue(playlist_id, db_path=DB_PATH), response)
+        songs = [{**song_with_cover(song), 'audio_url': f"/api/songs/{song['id']}/audio",
+                  'audio_available': playable(song)} for song in load_songs()['songs']]
+        playlist = playlist_with_covers(playlist_manager.get_playlist(playlist_id, db_path=DB_PATH))
+        history = playback_manager.get_history(playlist_id, db_path=DB_PATH)
+        pending = pending_auto_requests()
+        current_song = next((song for song in songs if state['current'] and song['id'] == state['current']['song_id']), None)
+        if current_song:
+            with database_manager.transaction(DB_PATH, immediate=False) as db:
+                pin = current_analysis_pin(db, playlist_id, state['current'])
+            if pin:
+                current_song = {**{k: v for k, v in current_song.items() if k not in ('analysis', 'highlight', 'playback_modes', 'playback_durations')}, **pin['fields']}
+    return {'schema_version': 1, 'playlist': playlist, 'queue': state, 'history': history,
+            'current_playback_song': current_song,
+            'songs': songs, 'pending_requests': pending,
+            'order_policy': {'recent_group_size': DEFAULT_POLICY.recent_group_size,
+                             'energy_threshold': DEFAULT_POLICY.energy_threshold,
+                             'bpm_threshold': DEFAULT_POLICY.bpm_threshold}}
+
+
 # ============================================================
 # 등록 음원 조회 공통 함수
 # ============================================================
@@ -1079,7 +1701,7 @@ async def delete_song(song_id: str):
 def find_registered_song(song_id: str):
     # 호출부에서 data_lock을 획득한 상태로 실행해야 함
     validate_delete_id(song_id, "song_")
-    songs_data = load_json(SONGS_JSON_PATH, "songs")
+    songs_data = load_songs()
     targets = [item for item in songs_data["songs"] if item.get("id") == song_id]
 
     if not targets:
@@ -1125,14 +1747,15 @@ def get_playable_audio_path(song: dict) -> Path:
 async def get_songs(response: Response):
     # 검수 대기 및 승인 음원을 모두 조회하며 저장 순서를 유지
     with data_lock:
-        data = load_json(SONGS_JSON_PATH, "songs")
+        reconcile_missing_audio_locked()
+        data = load_songs()
 
     # 삭제 또는 등록 이후 항상 최신 목록을 조회하도록 캐시 방지
     response.headers["Cache-Control"] = "no-store"
     return {
         "version": data["version"],
         "total": len(data["songs"]),
-        "songs": data["songs"]
+        "songs": [song_with_cover(song) for song in data["songs"]]
     }
 
 
@@ -1140,15 +1763,188 @@ async def get_songs(response: Response):
 async def get_song(song_id: str, response: Response):
     # 자동 분석 결과와 현재 검수 상태를 포함한 기존 곡 정보 반환
     with data_lock:
+        reconcile_missing_audio_locked()
         song = find_registered_song(song_id)
 
     response.headers["Cache-Control"] = "no-store"
-    return {"song": song}
+    return {"song": song_with_cover(song)}
 
 
 # ============================================================
 # 등록 음원 재생 API
 # ============================================================
+
+class SongMetadataPatch(BaseModel):
+    title: StrictStr | None = Field(default=None, min_length=1, max_length=200)
+    artist: StrictStr | None = Field(default=None, max_length=200)
+
+    class Config:
+        extra = "forbid"
+
+
+@app.patch('/api/songs/{song_id}')
+def edit_registered_song(song_id: str, request: SongMetadataPatch, response: Response):
+    # 파일명, 기존 신청 기록, 분석 및 수록 정보를 변경하지 않는다.
+    changes = request.model_dump(exclude_unset=True) if hasattr(request, "model_dump") else request.dict(exclude_unset=True)
+    if not changes or any(value is None for value in changes.values()):
+        raise HTTPException(status_code=400, detail='수정할 곡명 또는 가수명을 입력하세요.')
+    changes = {key: value.strip() for key, value in changes.items()}
+    if 'title' in changes and not changes['title']:
+        raise HTTPException(status_code=400, detail='곡명은 비워 둘 수 없습니다.')
+    if any(any(ord(char) < 32 for char in value) for value in changes.values()):
+        raise HTTPException(status_code=400, detail='제어 문자는 입력할 수 없습니다.')
+    with data_lock:
+        find_registered_song(song_id)
+        with database_manager.transaction(DB_PATH) as db:
+            db.execute('UPDATE songs SET ' + ','.join(key+'=?' for key in changes) + ' WHERE song_id=?',
+                       (*changes.values(), song_id))
+        song = find_registered_song(song_id)
+    response.headers['Cache-Control'] = 'no-store'
+    return {'song': song_with_cover(song)}
+
+
+@app.get('/api/songs/{song_id}/audio-diagnosis')
+def diagnose_registered_audio(song_id: str, response: Response):
+    # 접두어가 같아도 같은 음원이라고 판정하지 않는다. 후보의 이름만 반환한다.
+    with data_lock:
+        song = find_registered_song(song_id)
+        try:
+            get_playable_audio_path(song)
+            status = 'present'
+        except HTTPException as exc:
+            status = 'missing' if exc.status_code == 404 else 'unsafe'
+        candidates = []
+        if AUDIO_DIR.is_dir() and not AUDIO_DIR.is_symlink():
+            candidates = sorted(path.name for path in AUDIO_DIR.iterdir()
+                                if path.name.startswith(song_id+'_') and path.suffix.lower() == '.mp3'
+                                and path.is_file() and not path.is_symlink())
+        result = {'song_id': song_id, 'expected_filename': song['audio']['filename'], 'status': status,
+                  'candidate_filenames': candidates, 'candidate_identity_verified': False,
+                  'audio_available': playable(song)}
+    response.headers['Cache-Control'] = 'no-store'
+    return result
+
+
+@app.post('/api/songs/{song_id}/recover')
+def recover_registered_audio(song_id: str, response: Response):
+    # 사용자가 원래 파일을 복원한 후 수록된 목록만 동기화한다. 보관곡은 수록하지 않는다.
+    with data_lock:
+        song = find_registered_song(song_id)
+        get_playable_audio_path(song)
+        if not song['analysis']['analyzed']:
+            raise HTTPException(status_code=409, detail='분석 데이터가 없어 재생할 수 없습니다.')
+        with database_manager.transaction(DB_PATH) as db:
+            pids = [r[0] for r in db.execute('SELECT playlist_id FROM playlist_songs WHERE song_id=?', (song_id,))]
+            for pid in pids:
+                sync_playback_membership(db, pid)
+    response.headers['Cache-Control'] = 'no-store'
+    return {'song_id': song_id, 'audio_available': True, 'synced_playlist_ids': pids}
+
+
+def _job_key(song_id):
+    return (str(Path(DB_PATH).resolve()), song_id)
+
+
+def reanalysis_active(song_id):
+    return reanalysis_jobs.get(_job_key(song_id), {}).get('status') in ('queued', 'running')
+
+
+def _file_digest(path):
+    # 원본 파일 내용이 분석 도중 달라졌는지 확인한다.
+    digest = hashlib.sha256()
+    with path.open('rb') as file:
+        for chunk in iter(lambda: file.read(1024*1024), b''):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def current_analysis_pin(db, pid, current):
+    state = playback_state.load(db, pid)
+    pin = state['settings'].get('_current_analysis_pin') if state else None
+    if pin is None:
+        pin = legacy_analysis_pins.get((str(Path(DB_PATH).resolve()), pid))
+    if pin and (pin['playback_id'], pin['created_at']) == (current['playback_id'], current['created_at']):
+        return pin
+    return None
+
+
+def _pin_current_analysis(db, song):
+    # 진행 중인 재생 세션의 분석 구간을 최초 변경 직전 값으로 고정한다.
+    legacy = []
+    for row in db.execute("SELECT * FROM playback_items WHERE song_id=? AND status='PLAYING' AND playlist_id IS NOT NULL", (song['id'],)):
+        pid = row['playlist_id']
+        if current_analysis_pin(db, pid, row):
+            continue
+        pin = {'playback_id': row['playback_id'], 'created_at': row['created_at'],
+               'fields': {key: song[key] for key in ('analysis', 'highlight', 'playback_modes', 'playback_durations') if key in song}}
+        state = playback_state.load(db, pid)
+        if state is None:
+            legacy.append((pid, pin))
+        else:
+            state['settings']['_current_analysis_pin'] = pin
+            db.execute('UPDATE playback_state SET settings_json=? WHERE playlist_id=?',
+                       (json.dumps(state['settings'], ensure_ascii=False, allow_nan=False), pid))
+    return legacy
+
+
+def run_song_reanalysis(song_id, job_id, key):
+    # 신규 신청과 같은 GPU 잠금을 사용하며 데이터 잠금은 오래 점유하지 않는다.
+    try:
+        with analysis_lock:
+            with data_lock:
+                job = reanalysis_jobs[key]
+                if job['job_id'] != job_id:
+                    return
+                job.update(status='running', started_at=playback_manager._now())
+                original = find_registered_song(song_id)
+                path = get_playable_audio_path(original)
+                digest = _file_digest(path)
+            result = analyze_integrated(path)
+            fields = analysis_fields(result)
+            with data_lock:
+                latest = find_registered_song(song_id)
+                if get_playable_audio_path(latest) != path or _file_digest(path) != digest:
+                    raise ValueError('분석 중 원본 음원이 변경되었습니다.')
+                with database_manager.transaction(DB_PATH) as db:
+                    legacy = _pin_current_analysis(db, latest)
+                    data_repository.update_analysis(db, {**latest, **fields})
+                for pid, pin in legacy:
+                    legacy_analysis_pins[(key[0], pid)] = pin
+                job.update(status='succeeded', finished_at=playback_manager._now(), error=None)
+    except Exception as exc:
+        # 실패는 별도 작업 상태로만 기록한다. 이전 분석 행과 음원은 그대로 유지한다.
+        with data_lock:
+            job = reanalysis_jobs.get(key)
+            if job and job['job_id'] == job_id:
+                job.update(status='failed', finished_at=playback_manager._now(),
+                           error='재분석 실패: 원본 파일 및 분석 환경을 확인하세요.', error_type=type(exc).__name__)
+
+
+@app.post('/api/songs/{song_id}/reanalyze', status_code=202)
+def reanalyze_registered_song(song_id: str, background_tasks: BackgroundTasks, response: Response):
+    with data_lock:
+        song = find_registered_song(song_id)
+        get_playable_audio_path(song)
+        if reanalysis_active(song_id):
+            raise HTTPException(status_code=409, detail='이미 재분석 대기 또는 진행 중입니다.')
+        key = _job_key(song_id)
+        job = {'job_id': uuid.uuid4().hex, 'song_id': song_id, 'status': 'queued',
+               'requested_at': playback_manager._now(), 'started_at': None, 'finished_at': None, 'error': None}
+        reanalysis_jobs[key] = job
+        background_tasks.add_task(run_song_reanalysis, song_id, job['job_id'], key)
+        result = dict(job)
+    response.headers['Cache-Control'] = 'no-store'
+    return result
+
+
+@app.get('/api/songs/{song_id}/reanalyze')
+def get_reanalysis_status(song_id: str, response: Response):
+    with data_lock:
+        find_registered_song(song_id)
+        result = dict(reanalysis_jobs.get(_job_key(song_id), {'song_id': song_id, 'status': 'idle', 'job_id': None}))
+    response.headers['Cache-Control'] = 'no-store'
+    return result
+
 
 @app.head("/api/songs/{song_id}/audio", include_in_schema=False)
 @app.get(
@@ -1174,3 +1970,117 @@ async def get_song_audio(song_id: str):
         media_type="audio/mpeg",
         headers={"Cache-Control": "no-store"}
     )
+
+
+# ============================================================
+# 커버 이미지 관리 및 조회 API
+# ============================================================
+
+def song_with_cover(song):
+    return {**song, "cover_url": cover_manager.cover_url(song["id"])}
+
+
+def playlist_with_covers(playlist):
+    return {**playlist, "items": [
+        {**item, "cover_url": cover_manager.cover_url(item["song_id"])}
+        for item in playlist["items"]
+    ]}
+
+
+def ensure_registered_cover(song):
+    # 음원 등록은 이미 확정되었으므로 이미지 오류가 등록 실패로 전파되지 않음
+    try:
+        song_id, source_url = song["id"], song["source_url"]
+        path = cover_manager.cover_path(PROJECT_DIR, song_id)
+        if cover_manager.read_cover(path) is not None:
+            return
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(prefix=".cover_", dir=path.parent) as work:
+            prepared = cover_manager.prepare_cover(source_url, work)
+            with data_lock:
+                # 다운로드 중 영구 삭제된 곡의 커버가 다시 생성되는 것을 방지함
+                with database_manager.transaction(DB_PATH, immediate=False) as db:
+                    current = db.execute("SELECT source_url FROM songs WHERE song_id = ?", (song_id,)).fetchone()
+                if current is not None and current[0] == source_url:
+                    path = cover_manager.cover_path(PROJECT_DIR, song_id)
+                    if cover_manager.read_cover(path) is None:
+                        os.replace(prepared, path)
+    except Exception as error:
+        cover_manager.LOGGER.warning("커버 확보 실패 (%s): %s", song.get("id"), type(error).__name__)
+
+
+@app.get("/api/songs/{song_id}/cover", response_class=Response, responses={
+    200: {"content": {"image/jpeg": {}, "image/svg+xml": {}}, "description": "커버 이미지 또는 기본 이미지"},
+    404: {"description": "등록 음원 없음"}
+})
+async def get_song_cover(song_id: str):
+    # 이미지 누락 시에는 등록 음원에 한해 기본 이미지를 반환함
+    with data_lock:
+        validate_delete_id(song_id, "song_")
+        with database_manager.transaction(DB_PATH, immediate=False) as db:
+            if db.execute("SELECT 1 FROM songs WHERE song_id = ?", (song_id,)).fetchone() is None:
+                raise HTTPException(status_code=404, detail="해당 등록 음원을 찾을 수 없습니다.")
+        try:
+            data = cover_manager.read_cover(cover_manager.cover_path(PROJECT_DIR, song_id))
+        except (cover_manager.CoverError, OSError, RuntimeError):
+            data = None
+    return Response(content=data if data is not None else cover_manager.DEFAULT_COVER,
+                    media_type="image/jpeg" if data is not None else "image/svg+xml",
+                    headers={"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff"})
+
+
+# ============================================================
+# 조회 전용 음악 검색 및 영상 메타데이터
+# ============================================================
+
+class MusicMetadataRequest(BaseModel):
+    source_url: str = Field(min_length=1, max_length=2048)
+
+
+@app.get('/api/music/search')
+def search_music(response: Response, q: str = Query(default='', max_length=200),
+                 title: str = Query(default='', max_length=200),
+                 artist: str = Query(default='', max_length=200),
+                 limit: int = Query(default=10, ge=1, le=25)):
+    query = ' '.join(part.strip() for part in (q, title, artist) if part.strip())
+    if not query or len(query) > 400:
+        raise HTTPException(400, '곡명 또는 가수명을 입력해 주세요. 최대 검색 길이는 400자입니다.')
+    response.headers['Cache-Control'] = 'no-store'
+    try:
+        return music_metadata.search_music(query, limit)
+    except music_metadata.MusicLookupError as error:
+        raise HTTPException(error.status, str(error)) from None
+
+
+@app.post('/api/music/metadata')
+def lookup_music_metadata(request: MusicMetadataRequest, response: Response):
+    response.headers['Cache-Control'] = 'no-store'
+    try:
+        return music_metadata.lookup_metadata(request.source_url)
+    except music_metadata.MusicLookupError as error:
+        raise HTTPException(error.status, str(error)) from None
+
+
+# ============================================================
+# 동일 출처의 정적 프론트엔드 제공 (전체 프로젝트 공개 금지)
+# ============================================================
+
+@app.get('/player', include_in_schema=False)
+def redirect_player():
+    return RedirectResponse('/player/', status_code=307)
+
+
+@app.get('/player/', include_in_schema=False)
+def player_index():
+    return frontend_files.serve_file(PROJECT_DIR, ('frontend', 'ui_preview'), 'index.html')
+
+
+@app.get('/player/fonts/{font_name:path}', include_in_schema=False)
+@app.get('/fonts/{font_name:path}', include_in_schema=False)
+def player_font(font_name: str):
+    return frontend_files.serve_file(PROJECT_DIR, ('fonts',), font_name, font=True)
+
+
+@app.get('/player/{asset_path:path}', include_in_schema=False)
+def player_asset(asset_path: str):
+    return frontend_files.serve_file(PROJECT_DIR, ('frontend', 'ui_preview'), asset_path)

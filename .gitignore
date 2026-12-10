@@ -29,3 +29,19 @@ logs/
 
 # 운영 데이터
 /data/id_counters.json
+/data/christmas.db
+/data/christmas.db-wal
+/data/christmas.db-shm
+/data/christmas.db-journal
+/covers/
+
+# 격리된 테스트 데이터 및 실제 연동 검증 결과
+/tests/temp/
+
+# 운영 자료와 터널 실행 파일 제외
+/data/
+/audio/
+/tools/cloudflared/
+*.local
+*.db
+*.zip
