@@ -1,0 +1,1361 @@
+{
+  "description": "임시 DB와 모의 외부 API 응답을 이용해 실제 ASGI API를 실행하여 확보한 예제. 운영 데이터가 아님.",
+  "examples": [
+    {
+      "method": "GET",
+      "path": "/api/playback/settings",
+      "request": null,
+      "status": 200,
+      "response": {
+        "managed": false,
+        "settings": {
+          "shuffle_enabled": false,
+          "repeat_mode": "none",
+          "selected_mode": "A"
+        },
+        "state_revision": 0,
+        "cycle": {
+          "id": 0,
+          "status": "inactive",
+          "total": 0,
+          "consumed": 0,
+          "remaining": 0
+        },
+        "completed_song_ids": [],
+        "navigation": {
+          "can_previous": false,
+          "can_forward": false,
+          "previous_song_id": null,
+          "forward_song_id": null
+        }
+      }
+    },
+    {
+      "method": "PATCH",
+      "path": "/api/playback/settings",
+      "request": {
+        "expected_revision": 0,
+        "selected_mode": "C",
+        "shuffle_enabled": false,
+        "repeat_mode": "none"
+      },
+      "status": 200,
+      "response": {
+        "playlist_id": "playlist_0001",
+        "current": null,
+        "waiting": [
+          {
+            "playback_id": 1,
+            "song_id": "song_0001",
+            "playlist_id": "playlist_0001",
+            "request_id": null,
+            "position": 1,
+            "status": "WAITING",
+            "playback_mode": "C",
+            "created_at": "2026-12-08T14:58:40.245282",
+            "started_at": null,
+            "ended_at": null,
+            "is_locked": false,
+            "title": "song_0001",
+            "artist": "가수",
+            "energy": 0.25,
+            "bpm": 120.0,
+            "playlist_item_id": 1,
+            "audio_url": "/api/songs/song_0001/audio",
+            "cover_url": "/api/songs/song_0001/cover"
+          },
+          {
+            "playback_id": 2,
+            "song_id": "song_0002",
+            "playlist_id": "playlist_0001",
+            "request_id": null,
+            "position": 2,
+            "status": "WAITING",
+            "playback_mode": "C",
+            "created_at": "2026-12-08T14:58:40.261370",
+            "started_at": null,
+            "ended_at": null,
+            "is_locked": false,
+            "title": "song_0002",
+            "artist": "가수",
+            "energy": 0.25,
+            "bpm": 120.0,
+            "playlist_item_id": 2,
+            "audio_url": "/api/songs/song_0002/audio",
+            "cover_url": "/api/songs/song_0002/cover"
+          },
+          {
+            "playback_id": 3,
+            "song_id": "song_0003",
+            "playlist_id": "playlist_0001",
+            "request_id": null,
+            "position": 3,
+            "status": "WAITING",
+            "playback_mode": "C",
+            "created_at": "2026-12-08T14:58:40.284438",
+            "started_at": null,
+            "ended_at": null,
+            "is_locked": false,
+            "title": "song_0003",
+            "artist": "가수",
+            "energy": 0.25,
+            "bpm": 120.0,
+            "playlist_item_id": 3,
+            "audio_url": "/api/songs/song_0003/audio",
+            "cover_url": "/api/songs/song_0003/cover"
+          }
+        ],
+        "managed": true,
+        "settings": {
+          "shuffle_enabled": false,
+          "repeat_mode": "none",
+          "selected_mode": "C"
+        },
+        "state_revision": 1,
+        "cycle": {
+          "id": 1,
+          "status": "active",
+          "total": 3,
+          "consumed": 0,
+          "remaining": 3
+        },
+        "completed_song_ids": [],
+        "navigation": {
+          "can_previous": false,
+          "can_forward": false,
+          "previous_song_id": null,
+          "forward_song_id": null
+        },
+        "unavailable_song_ids": []
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/api/playback/start",
+      "request": {
+        "playback_id": 1,
+        "created_at": "2026-12-08T14:58:40.245282"
+      },
+      "status": 200,
+      "response": {
+        "playlist_id": "playlist_0001",
+        "current": {
+          "playback_id": 1,
+          "song_id": "song_0001",
+          "playlist_id": "playlist_0001",
+          "request_id": null,
+          "position": 1,
+          "status": "PLAYING",
+          "playback_mode": "C",
+          "created_at": "2026-12-08T14:58:40.245282",
+          "started_at": "2026-12-08T14:58:40.316738",
+          "ended_at": null,
+          "is_locked": false,
+          "title": "song_0001",
+          "artist": "가수",
+          "energy": 0.25,
+          "bpm": 120.0,
+          "playlist_item_id": 1,
+          "audio_url": "/api/songs/song_0001/audio",
+          "cover_url": "/api/songs/song_0001/cover"
+        },
+        "waiting": [
+          {
+            "playback_id": 2,
+            "song_id": "song_0002",
+            "playlist_id": "playlist_0001",
+            "request_id": null,
+            "position": 1,
+            "status": "WAITING",
+            "playback_mode": "C",
+            "created_at": "2026-12-08T14:58:40.261370",
+            "started_at": null,
+            "ended_at": null,
+            "is_locked": false,
+            "title": "song_0002",
+            "artist": "가수",
+            "energy": 0.25,
+            "bpm": 120.0,
+            "playlist_item_id": 2,
+            "audio_url": "/api/songs/song_0002/audio",
+            "cover_url": "/api/songs/song_0002/cover"
+          },
+          {
+            "playback_id": 3,
+            "song_id": "song_0003",
+            "playlist_id": "playlist_0001",
+            "request_id": null,
+            "position": 2,
+            "status": "WAITING",
+            "playback_mode": "C",
+            "created_at": "2026-12-08T14:58:40.284438",
+            "started_at": null,
+            "ended_at": null,
+            "is_locked": false,
+            "title": "song_0003",
+            "artist": "가수",
+            "energy": 0.25,
+            "bpm": 120.0,
+            "playlist_item_id": 3,
+            "audio_url": "/api/songs/song_0003/audio",
+            "cover_url": "/api/songs/song_0003/cover"
+          }
+        ],
+        "managed": true,
+        "settings": {
+          "shuffle_enabled": false,
+          "repeat_mode": "none",
+          "selected_mode": "C"
+        },
+        "state_revision": 2,
+        "cycle": {
+          "id": 1,
+          "status": "active",
+          "total": 3,
+          "consumed": 1,
+          "remaining": 2
+        },
+        "completed_song_ids": [],
+        "navigation": {
+          "can_previous": false,
+          "can_forward": false,
+          "previous_song_id": null,
+          "forward_song_id": null
+        },
+        "unavailable_song_ids": []
+      }
+    },
+    {
+      "method": "PATCH",
+      "path": "/api/playback/queue/3/position",
+      "request": {
+        "position": 1,
+        "created_at": "2026-12-08T14:58:40.284438",
+        "expected_revision": 2
+      },
+      "status": 200,
+      "response": {
+        "playlist_id": "playlist_0001",
+        "current": {
+          "playback_id": 1,
+          "song_id": "song_0001",
+          "playlist_id": "playlist_0001",
+          "request_id": null,
+          "position": 1,
+          "status": "PLAYING",
+          "playback_mode": "C",
+          "created_at": "2026-12-08T14:58:40.245282",
+          "started_at": "2026-12-08T14:58:40.316738",
+          "ended_at": null,
+          "is_locked": false,
+          "title": "song_0001",
+          "artist": "가수",
+          "energy": 0.25,
+          "bpm": 120.0,
+          "playlist_item_id": 1,
+          "audio_url": "/api/songs/song_0001/audio",
+          "cover_url": "/api/songs/song_0001/cover"
+        },
+        "waiting": [
+          {
+            "playback_id": 3,
+            "song_id": "song_0003",
+            "playlist_id": "playlist_0001",
+            "request_id": null,
+            "position": 1,
+            "status": "WAITING",
+            "playback_mode": "C",
+            "created_at": "2026-12-08T14:58:40.284438",
+            "started_at": null,
+            "ended_at": null,
+            "is_locked": true,
+            "title": "song_0003",
+            "artist": "가수",
+            "energy": 0.25,
+            "bpm": 120.0,
+            "playlist_item_id": 3,
+            "audio_url": "/api/songs/song_0003/audio",
+            "cover_url": "/api/songs/song_0003/cover"
+          },
+          {
+            "playback_id": 2,
+            "song_id": "song_0002",
+            "playlist_id": "playlist_0001",
+            "request_id": null,
+            "position": 2,
+            "status": "WAITING",
+            "playback_mode": "C",
+            "created_at": "2026-12-08T14:58:40.261370",
+            "started_at": null,
+            "ended_at": null,
+            "is_locked": false,
+            "title": "song_0002",
+            "artist": "가수",
+            "energy": 0.25,
+            "bpm": 120.0,
+            "playlist_item_id": 2,
+            "audio_url": "/api/songs/song_0002/audio",
+            "cover_url": "/api/songs/song_0002/cover"
+          }
+        ],
+        "managed": true,
+        "settings": {
+          "shuffle_enabled": false,
+          "repeat_mode": "none",
+          "selected_mode": "C"
+        },
+        "state_revision": 3,
+        "cycle": {
+          "id": 1,
+          "status": "active",
+          "total": 3,
+          "consumed": 1,
+          "remaining": 2
+        },
+        "completed_song_ids": [],
+        "navigation": {
+          "can_previous": false,
+          "can_forward": false,
+          "previous_song_id": null,
+          "forward_song_id": null
+        },
+        "unavailable_song_ids": []
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/api/playback/select",
+      "request": {
+        "expected_revision": 3,
+        "playback_id": 1,
+        "created_at": "2026-12-08T14:58:40.245282",
+        "song_id": "song_0003",
+        "target_playback_id": 3,
+        "target_created_at": "2026-12-08T14:58:40.284438"
+      },
+      "status": 200,
+      "response": {
+        "playlist_id": "playlist_0001",
+        "current": {
+          "playback_id": 3,
+          "song_id": "song_0003",
+          "playlist_id": "playlist_0001",
+          "request_id": null,
+          "position": 1,
+          "status": "PLAYING",
+          "playback_mode": "C",
+          "created_at": "2026-12-08T14:58:40.284438",
+          "started_at": "2026-12-08T14:58:40.333602",
+          "ended_at": null,
+          "is_locked": false,
+          "title": "song_0003",
+          "artist": "가수",
+          "energy": 0.25,
+          "bpm": 120.0,
+          "playlist_item_id": 3,
+          "audio_url": "/api/songs/song_0003/audio",
+          "cover_url": "/api/songs/song_0003/cover"
+        },
+        "waiting": [
+          {
+            "playback_id": 2,
+            "song_id": "song_0002",
+            "playlist_id": "playlist_0001",
+            "request_id": null,
+            "position": 1,
+            "status": "WAITING",
+            "playback_mode": "C",
+            "created_at": "2026-12-08T14:58:40.261370",
+            "started_at": null,
+            "ended_at": null,
+            "is_locked": false,
+            "title": "song_0002",
+            "artist": "가수",
+            "energy": 0.25,
+            "bpm": 120.0,
+            "playlist_item_id": 2,
+            "audio_url": "/api/songs/song_0002/audio",
+            "cover_url": "/api/songs/song_0002/cover"
+          }
+        ],
+        "managed": true,
+        "settings": {
+          "shuffle_enabled": false,
+          "repeat_mode": "none",
+          "selected_mode": "C"
+        },
+        "state_revision": 4,
+        "cycle": {
+          "id": 1,
+          "status": "active",
+          "total": 3,
+          "consumed": 2,
+          "remaining": 1
+        },
+        "completed_song_ids": [
+          "song_0001"
+        ],
+        "navigation": {
+          "can_previous": true,
+          "can_forward": false,
+          "previous_song_id": "song_0001",
+          "forward_song_id": null
+        },
+        "unavailable_song_ids": []
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/api/playback/previous",
+      "request": {
+        "expected_revision": 4,
+        "playback_id": 3,
+        "created_at": "2026-12-08T14:58:40.284438"
+      },
+      "status": 200,
+      "response": {
+        "playlist_id": "playlist_0001",
+        "current": {
+          "playback_id": 4,
+          "song_id": "song_0001",
+          "playlist_id": "playlist_0001",
+          "request_id": null,
+          "position": 1,
+          "status": "PLAYING",
+          "playback_mode": "C",
+          "created_at": "2026-12-08T14:58:40.342530",
+          "started_at": "2026-12-08T14:58:40.342530",
+          "ended_at": null,
+          "is_locked": false,
+          "title": "song_0001",
+          "artist": "가수",
+          "energy": 0.25,
+          "bpm": 120.0,
+          "playlist_item_id": 1,
+          "audio_url": "/api/songs/song_0001/audio",
+          "cover_url": "/api/songs/song_0001/cover"
+        },
+        "waiting": [
+          {
+            "playback_id": 2,
+            "song_id": "song_0002",
+            "playlist_id": "playlist_0001",
+            "request_id": null,
+            "position": 1,
+            "status": "WAITING",
+            "playback_mode": "C",
+            "created_at": "2026-12-08T14:58:40.261370",
+            "started_at": null,
+            "ended_at": null,
+            "is_locked": false,
+            "title": "song_0002",
+            "artist": "가수",
+            "energy": 0.25,
+            "bpm": 120.0,
+            "playlist_item_id": 2,
+            "audio_url": "/api/songs/song_0002/audio",
+            "cover_url": "/api/songs/song_0002/cover"
+          }
+        ],
+        "managed": true,
+        "settings": {
+          "shuffle_enabled": false,
+          "repeat_mode": "none",
+          "selected_mode": "C"
+        },
+        "state_revision": 5,
+        "cycle": {
+          "id": 1,
+          "status": "active",
+          "total": 3,
+          "consumed": 2,
+          "remaining": 1
+        },
+        "completed_song_ids": [
+          "song_0003"
+        ],
+        "navigation": {
+          "can_previous": false,
+          "can_forward": true,
+          "previous_song_id": null,
+          "forward_song_id": "song_0003"
+        },
+        "unavailable_song_ids": []
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/api/playback/next",
+      "request": {
+        "expected_revision": 5,
+        "playback_id": 4,
+        "created_at": "2026-12-08T14:58:40.342530",
+        "natural": false
+      },
+      "status": 200,
+      "response": {
+        "playlist_id": "playlist_0001",
+        "current": {
+          "playback_id": 5,
+          "song_id": "song_0003",
+          "playlist_id": "playlist_0001",
+          "request_id": null,
+          "position": 1,
+          "status": "PLAYING",
+          "playback_mode": "C",
+          "created_at": "2026-12-08T14:58:40.351819",
+          "started_at": "2026-12-08T14:58:40.351819",
+          "ended_at": null,
+          "is_locked": false,
+          "title": "song_0003",
+          "artist": "가수",
+          "energy": 0.25,
+          "bpm": 120.0,
+          "playlist_item_id": 3,
+          "audio_url": "/api/songs/song_0003/audio",
+          "cover_url": "/api/songs/song_0003/cover"
+        },
+        "waiting": [
+          {
+            "playback_id": 2,
+            "song_id": "song_0002",
+            "playlist_id": "playlist_0001",
+            "request_id": null,
+            "position": 1,
+            "status": "WAITING",
+            "playback_mode": "C",
+            "created_at": "2026-12-08T14:58:40.261370",
+            "started_at": null,
+            "ended_at": null,
+            "is_locked": false,
+            "title": "song_0002",
+            "artist": "가수",
+            "energy": 0.25,
+            "bpm": 120.0,
+            "playlist_item_id": 2,
+            "audio_url": "/api/songs/song_0002/audio",
+            "cover_url": "/api/songs/song_0002/cover"
+          }
+        ],
+        "managed": true,
+        "settings": {
+          "shuffle_enabled": false,
+          "repeat_mode": "none",
+          "selected_mode": "C"
+        },
+        "state_revision": 6,
+        "cycle": {
+          "id": 1,
+          "status": "active",
+          "total": 3,
+          "consumed": 2,
+          "remaining": 1
+        },
+        "completed_song_ids": [
+          "song_0001"
+        ],
+        "navigation": {
+          "can_previous": true,
+          "can_forward": false,
+          "previous_song_id": "song_0001",
+          "forward_song_id": null
+        },
+        "unavailable_song_ids": []
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/api/playback/next",
+      "request": {
+        "expected_revision": 6,
+        "playback_id": 5,
+        "created_at": "2026-12-08T14:58:40.351819",
+        "natural": true
+      },
+      "status": 200,
+      "response": {
+        "playlist_id": "playlist_0001",
+        "current": {
+          "playback_id": 2,
+          "song_id": "song_0002",
+          "playlist_id": "playlist_0001",
+          "request_id": null,
+          "position": 1,
+          "status": "PLAYING",
+          "playback_mode": "C",
+          "created_at": "2026-12-08T14:58:40.261370",
+          "started_at": "2026-12-08T14:58:40.360430",
+          "ended_at": null,
+          "is_locked": false,
+          "title": "song_0002",
+          "artist": "가수",
+          "energy": 0.25,
+          "bpm": 120.0,
+          "playlist_item_id": 2,
+          "audio_url": "/api/songs/song_0002/audio",
+          "cover_url": "/api/songs/song_0002/cover"
+        },
+        "waiting": [],
+        "managed": true,
+        "settings": {
+          "shuffle_enabled": false,
+          "repeat_mode": "none",
+          "selected_mode": "C"
+        },
+        "state_revision": 7,
+        "cycle": {
+          "id": 1,
+          "status": "active",
+          "total": 3,
+          "consumed": 3,
+          "remaining": 0
+        },
+        "completed_song_ids": [
+          "song_0001",
+          "song_0003"
+        ],
+        "navigation": {
+          "can_previous": true,
+          "can_forward": false,
+          "previous_song_id": "song_0003",
+          "forward_song_id": null
+        },
+        "unavailable_song_ids": []
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/api/playback/next",
+      "request": {
+        "expected_revision": 7,
+        "playback_id": 2,
+        "created_at": "2026-12-08T14:58:40.261370",
+        "natural": true
+      },
+      "status": 200,
+      "response": {
+        "playlist_id": "playlist_0001",
+        "current": null,
+        "waiting": [],
+        "managed": true,
+        "settings": {
+          "shuffle_enabled": false,
+          "repeat_mode": "none",
+          "selected_mode": "C"
+        },
+        "state_revision": 8,
+        "cycle": {
+          "id": 1,
+          "status": "ended",
+          "total": 3,
+          "consumed": 3,
+          "remaining": 0
+        },
+        "completed_song_ids": [
+          "song_0001",
+          "song_0003",
+          "song_0002"
+        ],
+        "navigation": {
+          "can_previous": true,
+          "can_forward": false,
+          "previous_song_id": "song_0003",
+          "forward_song_id": null
+        },
+        "unavailable_song_ids": []
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/api/playback/restart",
+      "request": {
+        "expected_revision": 8,
+        "playback_id": null,
+        "created_at": null
+      },
+      "status": 200,
+      "response": {
+        "playlist_id": "playlist_0001",
+        "current": {
+          "playback_id": 6,
+          "song_id": "song_0001",
+          "playlist_id": "playlist_0001",
+          "request_id": null,
+          "position": 1,
+          "status": "PLAYING",
+          "playback_mode": "C",
+          "created_at": "2026-12-08T14:58:40.376426",
+          "started_at": "2026-12-08T14:58:40.376625",
+          "ended_at": null,
+          "is_locked": false,
+          "title": "song_0001",
+          "artist": "가수",
+          "energy": 0.25,
+          "bpm": 120.0,
+          "playlist_item_id": 1,
+          "audio_url": "/api/songs/song_0001/audio",
+          "cover_url": "/api/songs/song_0001/cover"
+        },
+        "waiting": [
+          {
+            "playback_id": 7,
+            "song_id": "song_0002",
+            "playlist_id": "playlist_0001",
+            "request_id": null,
+            "position": 1,
+            "status": "WAITING",
+            "playback_mode": "C",
+            "created_at": "2026-12-08T14:58:40.376483",
+            "started_at": null,
+            "ended_at": null,
+            "is_locked": false,
+            "title": "song_0002",
+            "artist": "가수",
+            "energy": 0.25,
+            "bpm": 120.0,
+            "playlist_item_id": 2,
+            "audio_url": "/api/songs/song_0002/audio",
+            "cover_url": "/api/songs/song_0002/cover"
+          },
+          {
+            "playback_id": 8,
+            "song_id": "song_0003",
+            "playlist_id": "playlist_0001",
+            "request_id": null,
+            "position": 2,
+            "status": "WAITING",
+            "playback_mode": "C",
+            "created_at": "2026-12-08T14:58:40.376498",
+            "started_at": null,
+            "ended_at": null,
+            "is_locked": false,
+            "title": "song_0003",
+            "artist": "가수",
+            "energy": 0.25,
+            "bpm": 120.0,
+            "playlist_item_id": 3,
+            "audio_url": "/api/songs/song_0003/audio",
+            "cover_url": "/api/songs/song_0003/cover"
+          }
+        ],
+        "managed": true,
+        "settings": {
+          "shuffle_enabled": false,
+          "repeat_mode": "none",
+          "selected_mode": "C"
+        },
+        "state_revision": 9,
+        "cycle": {
+          "id": 2,
+          "status": "active",
+          "total": 3,
+          "consumed": 1,
+          "remaining": 2
+        },
+        "completed_song_ids": [],
+        "navigation": {
+          "can_previous": true,
+          "can_forward": false,
+          "previous_song_id": "song_0002",
+          "forward_song_id": null
+        },
+        "unavailable_song_ids": []
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/api/playlist/restore-all",
+      "request": null,
+      "status": 200,
+      "response": {
+        "restored_count": 1,
+        "restored_song_ids": [
+          "song_0002"
+        ],
+        "playlist": {
+          "id": "playlist_0001",
+          "name": "크리스마스 플레이리스트",
+          "description": null,
+          "created_at": "2026-12-08T14:58:40",
+          "updated_at": "2026-12-08T14:58:40",
+          "song_count": 3,
+          "playback_durations": {
+            "A": 237.0,
+            "B": 0.0,
+            "C": 300.0
+          },
+          "known_playback_durations": {
+            "A": 237.0,
+            "B": 0.0,
+            "C": 300.0
+          },
+          "missing_duration_counts": {
+            "A": 0,
+            "B": 0,
+            "C": 0
+          },
+          "song_ids": [
+            "song_0001",
+            "song_0003",
+            "song_0002"
+          ],
+          "items": [
+            {
+              "item_id": 1,
+              "song_id": "song_0001",
+              "position": 1,
+              "added_at": "2026-12-08T14:58:40",
+              "title": "song_0001",
+              "artist": "가수",
+              "duration": 100.0,
+              "review_status": "pending",
+              "analyzed": true,
+              "playback_durations": {
+                "A": 79.0,
+                "B": 0.0,
+                "C": 100.0
+              },
+              "cover_url": "/api/songs/song_0001/cover"
+            },
+            {
+              "item_id": 3,
+              "song_id": "song_0003",
+              "position": 2,
+              "added_at": "2026-12-08T14:58:40",
+              "title": "song_0003",
+              "artist": "가수",
+              "duration": 100.0,
+              "review_status": "pending",
+              "analyzed": true,
+              "playback_durations": {
+                "A": 79.0,
+                "B": 0.0,
+                "C": 100.0
+              },
+              "cover_url": "/api/songs/song_0003/cover"
+            },
+            {
+              "item_id": 4,
+              "song_id": "song_0002",
+              "position": 3,
+              "added_at": "2026-12-08T14:58:40",
+              "title": "song_0002",
+              "artist": "가수",
+              "duration": 100.0,
+              "review_status": "pending",
+              "analyzed": true,
+              "playback_durations": {
+                "A": 79.0,
+                "B": 0.0,
+                "C": 100.0
+              },
+              "cover_url": "/api/songs/song_0002/cover"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "method": "GET",
+      "path": "/api/playback/snapshot",
+      "request": null,
+      "status": 200,
+      "response": {
+        "schema_version": 1,
+        "playlist": {
+          "id": "playlist_0001",
+          "name": "크리스마스 플레이리스트",
+          "description": null,
+          "created_at": "2026-12-08T14:58:40",
+          "updated_at": "2026-12-08T14:58:40",
+          "song_count": 3,
+          "playback_durations": {
+            "A": 237.0,
+            "B": 0.0,
+            "C": 300.0
+          },
+          "known_playback_durations": {
+            "A": 237.0,
+            "B": 0.0,
+            "C": 300.0
+          },
+          "missing_duration_counts": {
+            "A": 0,
+            "B": 0,
+            "C": 0
+          },
+          "song_ids": [
+            "song_0001",
+            "song_0003",
+            "song_0002"
+          ],
+          "items": [
+            {
+              "item_id": 1,
+              "song_id": "song_0001",
+              "position": 1,
+              "added_at": "2026-12-08T14:58:40",
+              "title": "song_0001",
+              "artist": "가수",
+              "duration": 100.0,
+              "review_status": "pending",
+              "analyzed": true,
+              "playback_durations": {
+                "A": 79.0,
+                "B": 0.0,
+                "C": 100.0
+              },
+              "cover_url": "/api/songs/song_0001/cover"
+            },
+            {
+              "item_id": 3,
+              "song_id": "song_0003",
+              "position": 2,
+              "added_at": "2026-12-08T14:58:40",
+              "title": "song_0003",
+              "artist": "가수",
+              "duration": 100.0,
+              "review_status": "pending",
+              "analyzed": true,
+              "playback_durations": {
+                "A": 79.0,
+                "B": 0.0,
+                "C": 100.0
+              },
+              "cover_url": "/api/songs/song_0003/cover"
+            },
+            {
+              "item_id": 4,
+              "song_id": "song_0002",
+              "position": 3,
+              "added_at": "2026-12-08T14:58:40",
+              "title": "song_0002",
+              "artist": "가수",
+              "duration": 100.0,
+              "review_status": "pending",
+              "analyzed": true,
+              "playback_durations": {
+                "A": 79.0,
+                "B": 0.0,
+                "C": 100.0
+              },
+              "cover_url": "/api/songs/song_0002/cover"
+            }
+          ]
+        },
+        "queue": {
+          "playlist_id": "playlist_0001",
+          "current": {
+            "playback_id": 6,
+            "song_id": "song_0001",
+            "playlist_id": "playlist_0001",
+            "request_id": null,
+            "position": 1,
+            "status": "PLAYING",
+            "playback_mode": "C",
+            "created_at": "2026-12-08T14:58:40.376426",
+            "started_at": "2026-12-08T14:58:40.376625",
+            "ended_at": null,
+            "is_locked": false,
+            "title": "song_0001",
+            "artist": "가수",
+            "energy": 0.25,
+            "bpm": 120.0,
+            "playlist_item_id": 1,
+            "audio_url": "/api/songs/song_0001/audio",
+            "cover_url": "/api/songs/song_0001/cover"
+          },
+          "waiting": [
+            {
+              "playback_id": 8,
+              "song_id": "song_0003",
+              "playlist_id": "playlist_0001",
+              "request_id": null,
+              "position": 1,
+              "status": "WAITING",
+              "playback_mode": "C",
+              "created_at": "2026-12-08T14:58:40.376498",
+              "started_at": null,
+              "ended_at": null,
+              "is_locked": false,
+              "title": "song_0003",
+              "artist": "가수",
+              "energy": 0.25,
+              "bpm": 120.0,
+              "playlist_item_id": 3,
+              "audio_url": "/api/songs/song_0003/audio",
+              "cover_url": "/api/songs/song_0003/cover"
+            },
+            {
+              "playback_id": 9,
+              "song_id": "song_0002",
+              "playlist_id": "playlist_0001",
+              "request_id": null,
+              "position": 2,
+              "status": "WAITING",
+              "playback_mode": "C",
+              "created_at": "2026-12-08T14:58:40.393412",
+              "started_at": null,
+              "ended_at": null,
+              "is_locked": false,
+              "title": "song_0002",
+              "artist": "가수",
+              "energy": 0.25,
+              "bpm": 120.0,
+              "playlist_item_id": 4,
+              "audio_url": "/api/songs/song_0002/audio",
+              "cover_url": "/api/songs/song_0002/cover"
+            }
+          ],
+          "managed": true,
+          "settings": {
+            "shuffle_enabled": false,
+            "repeat_mode": "none",
+            "selected_mode": "C"
+          },
+          "state_revision": 11,
+          "cycle": {
+            "id": 2,
+            "status": "active",
+            "total": 3,
+            "consumed": 1,
+            "remaining": 2
+          },
+          "completed_song_ids": [],
+          "navigation": {
+            "can_previous": true,
+            "can_forward": false,
+            "previous_song_id": "song_0002",
+            "forward_song_id": null
+          },
+          "unavailable_song_ids": []
+        },
+        "history": [
+          {
+            "playback_id": 1,
+            "song_id": "song_0001",
+            "playlist_id": "playlist_0001",
+            "request_id": null,
+            "position": 1,
+            "status": "SKIPPED",
+            "playback_mode": "C",
+            "created_at": "2026-12-08T14:58:40.245282",
+            "started_at": "2026-12-08T14:58:40.316738",
+            "ended_at": "2026-12-08T14:58:40.333476",
+            "is_locked": false,
+            "title": "song_0001",
+            "artist": "가수",
+            "energy": 0.25,
+            "bpm": 120.0
+          },
+          {
+            "playback_id": 3,
+            "song_id": "song_0003",
+            "playlist_id": "playlist_0001",
+            "request_id": null,
+            "position": 1,
+            "status": "SKIPPED",
+            "playback_mode": "C",
+            "created_at": "2026-12-08T14:58:40.284438",
+            "started_at": "2026-12-08T14:58:40.333602",
+            "ended_at": "2026-12-08T14:58:40.342457",
+            "is_locked": false,
+            "title": "song_0003",
+            "artist": "가수",
+            "energy": 0.25,
+            "bpm": 120.0
+          },
+          {
+            "playback_id": 4,
+            "song_id": "song_0001",
+            "playlist_id": "playlist_0001",
+            "request_id": null,
+            "position": 1,
+            "status": "SKIPPED",
+            "playback_mode": "C",
+            "created_at": "2026-12-08T14:58:40.342530",
+            "started_at": "2026-12-08T14:58:40.342530",
+            "ended_at": "2026-12-08T14:58:40.351726",
+            "is_locked": false,
+            "title": "song_0001",
+            "artist": "가수",
+            "energy": 0.25,
+            "bpm": 120.0
+          },
+          {
+            "playback_id": 5,
+            "song_id": "song_0003",
+            "playlist_id": "playlist_0001",
+            "request_id": null,
+            "position": 1,
+            "status": "PLAYED",
+            "playback_mode": "C",
+            "created_at": "2026-12-08T14:58:40.351819",
+            "started_at": "2026-12-08T14:58:40.351819",
+            "ended_at": "2026-12-08T14:58:40.360380",
+            "is_locked": false,
+            "title": "song_0003",
+            "artist": "가수",
+            "energy": 0.25,
+            "bpm": 120.0
+          },
+          {
+            "playback_id": 2,
+            "song_id": "song_0002",
+            "playlist_id": "playlist_0001",
+            "request_id": null,
+            "position": 1,
+            "status": "PLAYED",
+            "playback_mode": "C",
+            "created_at": "2026-12-08T14:58:40.261370",
+            "started_at": "2026-12-08T14:58:40.360430",
+            "ended_at": "2026-12-08T14:58:40.368575",
+            "is_locked": false,
+            "title": "song_0002",
+            "artist": "가수",
+            "energy": 0.25,
+            "bpm": 120.0
+          }
+        ],
+        "songs": [
+          {
+            "id": "song_0001",
+            "title": "song_0001",
+            "artist": "가수",
+            "source_url": null,
+            "audio": {
+              "filename": "song_0001_테스트.mp3",
+              "duration": 100.0,
+              "format": "mp3"
+            },
+            "analysis": {
+              "structure": {
+                "beats": [
+                  0.2,
+                  0.7
+                ],
+                "downbeats": [
+                  0.2
+                ],
+                "beat_positions": [
+                  1,
+                  2
+                ]
+              },
+              "analyzed": true,
+              "analyzed_at": "t",
+              "bpm": 120.0,
+              "energy": 0.25
+            },
+            "highlight": null,
+            "review_status": "pending",
+            "playback_modes": {
+              "A": [
+                {
+                  "start": 1,
+                  "end": 80
+                }
+              ],
+              "B": [],
+              "C": [
+                {
+                  "start": 0,
+                  "end": 100
+                }
+              ]
+            },
+            "playback_durations": {
+              "A": 79,
+              "B": 0,
+              "C": 100
+            },
+            "cover_url": "/api/songs/song_0001/cover",
+            "audio_url": "/api/songs/song_0001/audio",
+            "audio_available": true
+          },
+          {
+            "id": "song_0002",
+            "title": "song_0002",
+            "artist": "가수",
+            "source_url": null,
+            "audio": {
+              "filename": "song_0002_테스트.mp3",
+              "duration": 100.0,
+              "format": "mp3"
+            },
+            "analysis": {
+              "structure": {
+                "beats": [
+                  0.2,
+                  0.7
+                ],
+                "downbeats": [
+                  0.2
+                ],
+                "beat_positions": [
+                  1,
+                  2
+                ]
+              },
+              "analyzed": true,
+              "analyzed_at": "t",
+              "bpm": 120.0,
+              "energy": 0.25
+            },
+            "highlight": null,
+            "review_status": "pending",
+            "playback_modes": {
+              "A": [
+                {
+                  "start": 1,
+                  "end": 80
+                }
+              ],
+              "B": [],
+              "C": [
+                {
+                  "start": 0,
+                  "end": 100
+                }
+              ]
+            },
+            "playback_durations": {
+              "A": 79,
+              "B": 0,
+              "C": 100
+            },
+            "cover_url": "/api/songs/song_0002/cover",
+            "audio_url": "/api/songs/song_0002/audio",
+            "audio_available": true
+          },
+          {
+            "id": "song_0003",
+            "title": "song_0003",
+            "artist": "가수",
+            "source_url": null,
+            "audio": {
+              "filename": "song_0003_테스트.mp3",
+              "duration": 100.0,
+              "format": "mp3"
+            },
+            "analysis": {
+              "structure": {
+                "beats": [
+                  0.2,
+                  0.7
+                ],
+                "downbeats": [
+                  0.2
+                ],
+                "beat_positions": [
+                  1,
+                  2
+                ]
+              },
+              "analyzed": true,
+              "analyzed_at": "t",
+              "bpm": 120.0,
+              "energy": 0.25
+            },
+            "highlight": null,
+            "review_status": "pending",
+            "playback_modes": {
+              "A": [
+                {
+                  "start": 1,
+                  "end": 80
+                }
+              ],
+              "B": [],
+              "C": [
+                {
+                  "start": 0,
+                  "end": 100
+                }
+              ]
+            },
+            "playback_durations": {
+              "A": 79,
+              "B": 0,
+              "C": 100
+            },
+            "cover_url": "/api/songs/song_0003/cover",
+            "audio_url": "/api/songs/song_0003/audio",
+            "audio_available": true
+          }
+        ],
+        "pending_requests": [],
+        "order_policy": {
+          "recent_group_size": 3,
+          "energy_threshold": 0.03,
+          "bpm_threshold": 15.0
+        }
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/api/playback/next",
+      "request": {
+        "expected_revision": 11,
+        "playback_id": 6,
+        "created_at": "stale"
+      },
+      "status": 409,
+      "response": {
+        "detail": "현재 재생 항목이 변경되었습니다."
+      }
+    },
+    {
+      "method": "GET",
+      "path": "/api/music/search?title=%EA%B2%A8%EC%9A%B8&artist=%EA%B0%80%EC%88%98&limit=5",
+      "request": null,
+      "status": 200,
+      "response": {
+        "query": "겨울 가수",
+        "total": 1,
+        "items": [
+          {
+            "video_id": "abcdefghijk",
+            "title": "Snow & Christmas (Official Audio)",
+            "artist": "Singer",
+            "channel_name": "Singer - Topic",
+            "video_title": "Snow & Christmas (Official Audio)",
+            "source_url": "https://www.youtube.com/watch?v=abcdefghijk",
+            "thumbnail_url": "https://i.ytimg.com/vi/abcdefghijk/hqdefault.jpg",
+            "metadata_status": "inferred",
+            "official_hints": [
+              "topic_channel_name",
+              "official_title_text"
+            ],
+            "official_verified": false,
+            "provider": "youtube"
+          }
+        ]
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/api/music/metadata",
+      "request": {
+        "source_url": "https://music.youtube.com/watch?v=abcdefghijk"
+      },
+      "status": 200,
+      "response": {
+        "video_id": "abcdefghijk",
+        "title": "Snow & Christmas (Official Audio)",
+        "artist": "Singer",
+        "channel_name": "Singer - Topic",
+        "video_title": "Snow & Christmas (Official Audio)",
+        "source_url": "https://music.youtube.com/watch?v=abcdefghijk",
+        "thumbnail_url": "https://i.ytimg.com/vi/abcdefghijk/hqdefault.jpg",
+        "metadata_status": "inferred",
+        "official_hints": [
+          "topic_channel_name",
+          "official_title_text"
+        ],
+        "official_verified": false,
+        "provider": "youtube"
+      }
+    }
+  ]
+}

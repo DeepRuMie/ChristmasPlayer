@@ -1,0 +1,31 @@
+<!doctype html>
+<html lang="ko">
+<head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#10251f"><title>JJBY's X-Mas — UI 검증본</title>
+<link rel="stylesheet" href="css/style.css">
+<script defer src="js/mock_provider.js"></script><script defer src="js/player.js"></script>
+</head>
+<body>
+<main class="screen" id="screen">
+<div id="snow" class="snow" aria-hidden="true"></div>
+<header class="header"><h1><span data-icon="snow"></span>JJBY's X-Mas</h1><time id="clock"><span id="clockDate">DEC 7  </span><span id="clockHour">21</span><span class="clock-colon" aria-hidden="true">:</span><span id="clockMinute">32</span></time><button class="icon-btn" id="settings" aria-label="설정" data-icon="settings"></button></header>
+<div class="main-layout">
+<section class="player" aria-label="현재 재생곡">
+<button type="button" class="cover" id="cover" aria-label="일시정지"><span class="cover-frame"><span data-icon="snow"></span><span id="coverArtist">TWICE</span><span id="coverTitle">Merry &amp; Happy</span><svg viewBox="0 0 100 80" class="tree" aria-hidden="true"><path d="M50 4 25 35H38L12 65H88L62 35H75Z" fill="#254e39" stroke="#d8bd87"/><path d="M45 65H55V78H45Z" fill="#c8b184"/><g fill="#e4cc96"><circle cx="50" cy="23" r="2.5"/><circle cx="30" cy="55" r="2.5"/><circle cx="68" cy="52" r="2.5"/></g></svg></span></button>
+<div class="song-info"><h2 id="songTitle">Merry &amp; Happy</h2><p id="songArtist">TWICE</p></div>
+<div class="progress"><input id="progress" type="range" min="0" max="190" step="1" value="52" aria-label="재생 위치"><div class="times"><span id="elapsed">0:52</span><span id="duration">3:10</span></div></div>
+<div class="transport"><div class="primary-controls"><button class="icon-btn previous" id="previous" data-icon="previous" aria-label="이전곡"></button><button class="icon-btn play" id="play" data-icon="pause" aria-label="일시정지"></button><button class="icon-btn next" id="next" data-icon="next" aria-label="다음곡"></button></div><div class="secondary-controls" id="originalControls"><button class="icon-btn" id="repeat" data-icon="repeat" aria-label="반복 없음"></button><button class="icon-btn" id="shuffle" data-icon="shuffle" aria-label="셔플" aria-pressed="false"></button></div><div class="volume-controls"><button class="icon-btn" id="mute" data-icon="volume" aria-label="음소거"></button><input id="volume" type="range" min="0" max="100" value="80" aria-label="볼륨"></div></div>
+</section>
+<section class="queue" aria-label="다음 트랙"><div class="queue-head"><h2>다음 트랙</h2><button class="icon-btn" id="searchBtn" data-icon="search" aria-label="검색" aria-expanded="false"></button><button class="icon-btn" id="menuBtn" data-icon="more" aria-label="더보기" aria-expanded="false"></button></div>
+<div class="search-wrap" id="searchWrap" inert><div class="search-inner"><div class="search-field"><input id="filter" type="text" placeholder="곡 제목 및 가수 검색" aria-label="다음 트랙 검색" autocomplete="off"><button class="icon-btn" id="clear" data-icon="x" aria-label="검색어 삭제 및 닫기"></button></div></div></div>
+<div id="tracks" class="tracks"></div>
+<div id="menu" class="popup menu" hidden><button data-panel="add"><span data-icon="plus"></span>곡 추가</button><button data-panel="archive"><span data-icon="archive"></span>보관곡</button><button data-panel="requests"><span data-icon="list"></span>신청 현황</button><button data-panel="history"><span data-icon="history"></span>재생 이력</button></div>
+</section></div>
+<footer class="footer"><div class="mode-group"><span class="label">재생 모드</span><div class="segments" role="group" aria-label="재생 모드"><button data-mode="A" aria-pressed="true">리믹스</button><button data-mode="B" aria-pressed="false">하이라이트</button><button data-mode="C" aria-pressed="false">원곡</button></div></div><div class="separator" aria-hidden="true"></div><div class="crossfade"><span class="label cf-status" id="cfStatus">크로스페이드 · ON</span><div class="auto-group" id="autoGroup"><span>자동</span><button id="auto" class="toggle" role="switch" aria-label="자동 크로스페이드" aria-checked="true"><span></span></button></div><div class="fade-group" id="fadeGroup"><input id="fade" type="range" min="0.5" max="7" step="0.1" value="2" disabled aria-label="수동 전환 길이"><output id="fadeValue" for="fade">2.0초</output></div></div></footer>
+<div class="signature">두루미네 코딩둥지</div>
+<div id="settingsPanel" class="popup settings-panel" hidden><h3>설정</h3><div><span>서버 연결 상태</span><span>미연동</span></div><div><span>재생 환경</span><span>UI 검증용 모의 데이터</span></div><div><span>자동 전환 상한</span><span>미확정</span></div></div>
+<dialog id="modal" aria-labelledby="modalTitle"><div class="modal-head"><h3 id="modalTitle"></h3><button id="modalClose" class="icon-btn" data-icon="x" aria-label="닫기"></button></div><div id="modalBody"></div></dialog>
+<div id="error" class="error" role="alert" hidden></div>
+</main>
+</body></html>

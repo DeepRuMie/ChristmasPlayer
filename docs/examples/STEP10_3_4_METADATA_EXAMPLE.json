@@ -1,0 +1,31 @@
+{
+  "description": "모의 yt-dlp 응답을 실제 FastAPI URL 조회 API에 전달한 예제. 실제 외부 조회 결과가 아님.",
+  "method": "POST",
+  "path": "/api/music/metadata",
+  "request": {
+    "source_url": "https://music.youtube.com/watch?v=abcdefghijk"
+  },
+  "status": 200,
+  "response": {
+    "video_id": "abcdefghijk",
+    "title": "겨울 노래",
+    "artist": "가수 A, 가수 B",
+    "channel_name": "채널 - Topic",
+    "video_title": "영상 제목 (Official Audio)",
+    "source_url": "https://music.youtube.com/watch?v=abcdefghijk",
+    "thumbnail_url": "https://lh3.googleusercontent.com/test",
+    "metadata_status": "inferred",
+    "official_hints": [
+      "topic_channel_name",
+      "official_title_text"
+    ],
+    "official_verified": false,
+    "provider": "youtube",
+    "album": "겨울 앨범",
+    "metadata_sources": {
+      "title": "track",
+      "artist": "artists",
+      "album": "album"
+    }
+  }
+}

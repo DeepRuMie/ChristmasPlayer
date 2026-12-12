@@ -1,0 +1,7 @@
+WARNING: The directory '/home/oai/.cache/pip' or its parent directory is not owned or is not writable by the current user. The cache has been disabled. Check the permissions and owner of that directory. If executing pip with sudo, you should use sudo's -H flag.
+ERROR: Could not find a version that satisfies the requirement ytmusicapi==1.12.4 (from versions: none)
+ERROR: No matching distribution found for ytmusicapi==1.12.4
+
+실제 requests.get 접속 시도: music.youtube.com, www.youtube.com, pypi.org 모두 NameResolutionError (DNS 해석 실패).
+TWICE Merry & Happy: yt-dlp=error (0.774초), 앨범=error, 상위 후보=0, 목표 ID 순위=None
+보고서: /tmp/cp104/tests/temp/external_music_search__7txklyd/report.json

@@ -1,0 +1,13 @@
+# 다운로드된 실행 파일과 임시 다운로드 제외
+/cloudflared.exe
+/*.part
+
+# 로컬 접속 비밀번호는 Git에 업로드하지 않는다.
+/prototype_password.local
+
+# 프로토타입 실행 상태, 접속 주소, 로그 및 잠금 파일 제외
+/prototype_tunnel_*
+
+# 로컬 실행 및 인증 관련 파일 전체 제외
+/*
+!/.gitignore
