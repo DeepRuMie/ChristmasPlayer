@@ -10,6 +10,10 @@
     const originalToggle = base.toggleAudio;
     const originalCancel = base.cancelCrossfade;
     const PRELOAD_LEAD = 18;
+    // 자동 길이는 준비 이후에 결정되므로 준비/정기 조회 보호에는 최대 길이를 사용한다.
+    const AUTO_MAX = 7, AUTO_MIN = 2, AUTO_DRIFT_LIMIT = .12;
+    const fadeWindow = view => view.auto ? AUTO_MAX : view.fadeDuration();
+    const fadeConfig = view => view.auto ? 'auto' : `manual:${view.fadeDuration()}`;
     // STEP 12-8-3: 유휴 조회와 전환 준비/인계가 같은 API 잠금을 경쟁하지 않도록 한다.
     // 진단 기록은 브라우저 메모리에만 최대 240건 보존한다.
     const diagnostics = [];
@@ -52,7 +56,7 @@
         const candidate=view.fadeCandidate();
         const remaining=s.ranges[s.index].end-s.audio.currentTime;
         const protectedNow=f?.phase==='fading' || (!s.audio.paused && !s.audio.seeking &&
-            !s.audio.error && candidate && remaining>-.1 && remaining<=view.fadeDuration()+PRELOAD_LEAD &&
+            !s.audio.error && candidate && remaining>-.1 && remaining<=fadeWindow(view)+PRELOAD_LEAD &&
             view.fadeFailedKey!==candidate.key);
         if (!protectedNow) { s.idleFadePollSince=null; return false; }
         // 재생 위치가 멈춘 예외 상황에서도 서버 조회를 무기한 막지 않는다.
@@ -84,17 +88,37 @@
     const EPS = 0.001;
     const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
 
-    // 실제 분석 비트만 사용한다. 비트가 없을 때 다운비트가 있으면 대체 사용한다.
-    function nearestBeat(track, center, low, high) {
-        const structure = track?.analysis?.structure;
-        const valid = a => Array.isArray(a) && a.some(Number.isFinite);
-        const beats = valid(structure?.beats) ? structure.beats : structure?.downbeats;
-        if (!valid(beats)) return null;
-        let best = null;
-        for (const t of beats) {
-            if (!Number.isFinite(t) || t < low - EPS || t > high + EPS) continue;
-            if (best === null || Math.abs(t-center) < Math.abs(best-center) - EPS ||
-                (Math.abs(Math.abs(t-center)-Math.abs(best-center)) <= EPS && t < best)) best = t;
+    // 마디 내 박자 순번이 확인된 비트만 사용한다. 순번이 없으면 실제 다운비트만 사용한다.
+    // 중앙 이동은 최대 0.5초, 탐색 범위는 중앙 양옆 최대 0.65초로 제한한다.
+    function phaseBeats(track, center, low, high, length) {
+        const st=track?.analysis?.structure, beats=st?.beats, positions=st?.beat_positions;
+        const radius=Math.min(.65,length/2), result=[];
+        const add=(t,beat)=>{
+            if(Number.isFinite(t)&&Number.isInteger(beat)&&beat>0&&t>=low-EPS&&t<=high+EPS&&Math.abs(t-center)<=radius+EPS)
+                result.push({t,beat});
+        };
+        if(Array.isArray(beats)&&Array.isArray(positions)&&beats.length===positions.length) {
+            for(let i=0;i<beats.length;i++)add(beats[i],positions[i]);
+        } else if(Array.isArray(st?.downbeats)) {
+            for(const t of st.downbeats)add(t,1);
+        }
+        return result;
+    }
+    function matchingPhase(outTrack,inTrack,outCenter,inCenter,outLow,outHigh,inLow,inHigh,length,usable) {
+        const left=phaseBeats(outTrack,outCenter,outLow,outHigh,length);
+        const right=phaseBeats(inTrack,inCenter,inLow,inHigh,length);
+        const originalIn=inCenter-length/2, maxShift=Math.min(.5,length/2);
+        let best=null;
+        for(const a of left)for(const b of right) {
+            if(a.beat!==b.beat)continue;
+            const incoming=originalIn+(b.t-inCenter)-(a.t-outCenter);
+            const shift=Math.abs(incoming-originalIn);
+            if(shift>maxShift+EPS||!usable(incoming))continue;
+            // 분석 중앙점에서 지나치게 멀어지지 않는 후보 중 첫 박, 세 번째 박을 우선한다.
+            const rank=a.beat===1?0:a.beat===3?1:2;
+            const distance=Math.abs(a.t-outCenter)+Math.abs(b.t-inCenter)+shift;
+            if(!best||rank<best.rank||(rank===best.rank&&distance<best.distance-EPS))
+                best={outBeat:a.t,inBeat:b.t,beat:a.beat,incoming,rank,distance};
         }
         return best;
     }
@@ -113,60 +137,116 @@
         const end = start + length;
         const inLimit = Math.min(inRange.end, inDuration);
         if (start >= outDuration || inStart < 0 || inStart >= inLimit) return null;
-        // 가장 가까운 정박을 양방향 탐색. 실제 음원이 존재하는 논리적 구간만 대상으로 한다.
-        const a = nearestBeat(outTrack, start + length / 2, start, Math.min(end, outDuration));
-        const b = nearestBeat(inTrack, originalIn + length / 2, Math.max(0, originalIn), Math.min(originalIn + length, inLimit));
-        let incoming = originalIn, offset = 0, aligned = false;
-        if (a !== null && b !== null) {
-            // A의 시작점은 경계 보정값을 유지하고 B의 재생 시점을 이동한다.
-            const proposed = b - (a - start);
-            const finish = proposed + length;
-            // 첫 구간을 이미 소진하거나 음원이 시작되기 전에 끝나는 정렬은 적용하지 않는다.
-            if (finish >= -EPS && finish < inLimit - .05 && b >= 0 && b < inLimit) {
-                incoming = proposed;
-                offset = originalIn - incoming;
-                aligned = true;
-            }
+        // A의 논리적 중앙은 유지하고 B만 제한적으로 이동한다. 다른 박자 순번은 강제로 맞추지 않는다.
+        const outCenter=start+length/2, inCenter=inStart;
+        const match=matchingPhase(outTrack,inTrack,outCenter,inCenter,start,Math.min(end,outDuration),
+            Math.max(0,originalIn),Math.min(originalIn+length,inLimit),length,
+            proposed=>proposed+length>=inStart-EPS&&proposed+length<inLimit-.05);
+        const incoming=match?.incoming??originalIn;
+        if(incoming+length<-EPS||incoming+length>=inLimit-.05)return null;
+        return {length,outStart:start,outEnd:end,outPhysicalEnd:Math.min(end,outDuration),
+            inStart:incoming,inEnd:incoming+length,inLimit,delay:Math.max(0,-incoming),
+            outBeat:match?.outBeat??null,inBeat:match?.inBeat??null,beat:match?.beat??null,
+            offset:originalIn-incoming,aligned:!!match,downbeats:match?.beat===1};
+    }
+
+    // STEP 14: 전환 경계에 가까운 실제 비트 간격의 중앙값을 우선 사용한다.
+    // 분석 BPM은 국소 비트 간격을 구할 수 없을 때만 대체값으로 사용한다.
+    function localPeriod(track, center) {
+        const structure=track?.analysis?.structure, beats=structure?.beats;
+        const intervals=[];
+        if (Array.isArray(beats)) for (let i=1;i<beats.length;i++) {
+            const a=beats[i-1], b=beats[i];
+            if (!Number.isFinite(a) || !Number.isFinite(b)) continue;
+            const period=b-a, distance=Math.abs((a+b)/2-center);
+            if (period>=.25 && period<=1.5 && distance<=4) intervals.push({period,distance});
         }
-        if (incoming + length < -EPS || incoming + length >= inLimit - .05) return null;
-        return {length, outStart:start, outEnd:end, outPhysicalEnd:Math.min(end, outDuration),
-            inStart:incoming, inEnd:incoming+length, inLimit, delay:Math.max(0,-incoming),
-            outBeat:a, inBeat:b, offset, aligned};
+        const median = values => {
+            const a=values.slice().sort((x,y)=>x-y), i=Math.floor(a.length/2);
+            return a.length%2?a[i]:(a[i-1]+a[i])/2;
+        };
+        if (intervals.length>=3) {
+            const values=intervals.sort((a,b)=>a.distance-b.distance).slice(0,6).map(x=>x.period);
+            const period=median(values), variation=median(values.map(v=>Math.abs(v-period)));
+            return {period,variation,source:'local-beats'};
+        }
+        for (const bpm of [structure?.bpm,track?.analysis?.bpm,track?.bpm]) {
+            if (Number.isFinite(bpm) && bpm>=40 && bpm<=240) return {period:60/bpm,variation:0,source:'bpm'};
+        }
+        return null;
+    }
+
+    function autoTransition(outTrack,inTrack,outRange,inRange,outDuration,inDuration) {
+        if (!outRange || !inRange || ![outRange.start,outRange.end,inRange.start,inRange.end,outDuration,inDuration].every(Number.isFinite)) return null;
+        const outEnd=Math.min(outRange.end,outDuration), inLimit=Math.min(inRange.end,inDuration);
+        const cap=Math.min(AUTO_MAX,2*(outEnd-outRange.start),2*(inLimit-inRange.start-.06));
+        if (cap<AUTO_MIN) return null;
+        const a=localPeriod(outTrack,outEnd), b=localPeriod(inTrack,inRange.start);
+        const choices=[];
+        if (a && b) {
+            // 중앙 정렬 뒤 양 끝에서 누적될 박자 차이를 추정한다. 속도/음정은 변경하지 않는다.
+            const driftPerBeat=Math.abs(a.period-b.period)+a.variation+b.variation;
+            const period=(a.period+b.period)/2;
+            // 박자 차이가 작은 경우에만 두 마디까지 길게 전환한다. 그 외에는 최소 2초를 사용한다.
+            if (4*driftPerBeat<=AUTO_DRIFT_LIMIT && 8*period>=AUTO_MIN && 8*period<=cap)
+                choices.push({beats:8,length:8*period});
+            if (2*driftPerBeat<=AUTO_DRIFT_LIMIT && 4*period>=AUTO_MIN && 4*period<=cap)
+                choices.push({beats:4,length:4*period});
+        } else {
+            // 박자 정보를 충분히 얻지 못하면 기존 2초 정책으로 대체한다.
+            choices.push({beats:null,length:2});
+        }
+        const attempted=new Set();
+        let firstValid=null;
+        // 적정 박자 수를 우선하되 2초 미만은 허용하지 않는다. 확보할 수 없으면 자연 전환한다.
+        for (const choice of [...choices,{beats:null,length:AUTO_MIN}]) {
+            const length=choice.length;
+            if (attempted.has(length)) continue;
+            attempted.add(length);
+            const plan=planTransition(outTrack,inTrack,outRange,inRange,outDuration,inDuration,length);
+            if (!plan) continue;
+            const result={...plan,auto:true,nominalBeats:choice.beats,
+                outPeriod:a?.period??null,inPeriod:b?.period??null,
+                outPeriodSource:a?.source??null,inPeriodSource:b?.source??null,
+                estimatedEdgeDrift:a&&b?length/(a.period+b.period)*(Math.abs(a.period-b.period)+a.variation+b.variation):null};
+            if (plan.aligned) return result;
+            if (!firstValid) firstValid=result;
+        }
+        return firstValid;
     }
 
     // STEP 12-8-2: 기존 두 마디/수동 상한/생략 구간 제약으로 결정된 길이를 유지한다.
     // 동일 음원 내부에서는 실제 두 구간의 경계 안팎을 절반씩 사용한다.
     function centeredHighlightPlan(track, a, b, duration, auto, manual) {
-        const legacy = planHighlightJoin(track,a,b,auto,manual);
-        if (!legacy || !Number.isFinite(duration) || duration <= 0) return null;
-        const limit = Math.min(b.end,duration);
-        // 매우 짧은 구간은 반 길이를 확보할 수 있는 만큼만 제한한다.
-        const length = Math.min(legacy.length,2*(a.end-a.start),2*(limit-b.start-.06));
-        if (!Number.isFinite(length) || length < .3) return null;
-        const outStart = a.end-length/2, outEnd = outStart+length;
-        const originalIn = b.start-length/2;
-        // 동일 음원 내부에서는 중복 재생 및 음원 범위 초과를 허용하지 않는다.
-        const usable = start => start >= 0 && start >= outEnd-EPS && start+length < limit-.05;
-        if (outStart < a.start-EPS || outEnd > duration || !usable(originalIn)) return null;
-        const outBeat = nearestBeat(track,a.end,outStart,outEnd);
-        const inBeat = nearestBeat(track,b.start,originalIn,originalIn+length);
-        let inStart = originalIn, aligned = false;
-        if (outBeat !== null && inBeat !== null) {
-            const candidate = inBeat-(outBeat-outStart);
-            // 정박 보정 후에도 다음 분석 구간에 진입하고, 구간 끝을 소진하지 않아야 한다.
-            if (usable(candidate) && candidate+length >= b.start-EPS &&
-                Math.abs(candidate-originalIn) <= length/2+EPS) {
-                inStart = candidate; aligned = true;
-            }
-        }
+        const legacy=planHighlightJoin(track,a,b,auto,manual);
+        if(!a||!b||!Number.isFinite(duration)||duration<=0)return null;
+        const cap=highlightJoinCap(track,a,b,auto,manual);
+        if(cap===null||(!auto&&!legacy))return null;
+        const limit=Math.min(b.end,duration);
+        // 자동은 최소 2초, 최대 7초와 기존 두 마디/생략 구간 상한을 동시에 만족해야 한다.
+        // 수동은 이전 계획에서 정해진 길이를 그대로 유지한다.
+        const maxLength=Math.min(cap,auto?AUTO_MAX:Infinity,2*(a.end-a.start),2*(limit-b.start-.06));
+        const length=Math.min(maxLength,auto?Math.max(AUTO_MIN,legacy?.length??AUTO_MIN):legacy.length);
+        if(!Number.isFinite(length)||length<(auto?AUTO_MIN:.3))return null;
+        const outStart=a.end-length/2, outEnd=outStart+length;
+        const originalIn=b.start-length/2;
+        // 동일 음원 내부의 중복 재생과 범위 초과를 방지한다.
+        const usable=start=>start>=0&&start>=outEnd-EPS&&start+length<limit-.05;
+        if(outStart<a.start-EPS||outEnd>duration||!usable(originalIn))return null;
+        const match=matchingPhase(track,track,a.end,b.start,outStart,outEnd,originalIn,originalIn+length,length,
+            candidate=>usable(candidate)&&candidate+length>=b.start-EPS);
+        // 기존 자동 계획도 없고 동일 박자도 확인할 수 없으면 기존 구간 이동으로 복귀한다.
+        if(auto&&!legacy&&!match)return null;
+        const inStart=match?.incoming??originalIn;
         return {length,outStart,outEnd,inStart,inEnd:inStart+length,
-            outBeat,inBeat,aligned,offset:originalIn-inStart,beat:null};
+            outBeat:match?.outBeat??null,inBeat:match?.inBeat??null,aligned:!!match,
+            offset:originalIn-inStart,beat:match?.beat??null,downbeats:match?.beat===1};
     }
 
     // 기존 하이라이트 준비·재생·미디어 인계·취소 처리는 건드리지 않는다.
     // 동일 구간의 계획 객체를 유지해야 진행 중인 페이드가 취소되지 않는다.
     ChristmasPlayerAudioView.prototype.highlightPlan = function(s) {
-        const key = JSON.stringify(['centered-v1',s.index,this.auto,this.fade,s.audio.duration]);
+        const key = JSON.stringify(['centered-v2',s.index,this.auto,this.fade,s.audio.duration]);
         if (s.highlightPlanKey !== key) {
             s.highlightPlanKey = key;
             s.highlightPlan = centeredHighlightPlan(s.highlightTrack,s.ranges[s.index],
@@ -175,11 +255,8 @@
         return s.highlightPlan;
     };
 
-    // 실제 재생 가능한 부분과 관계없이 같은 논리적 길이로 선형 이득을 계산한다.
-    const gains = (elapsed, length) => {
-        const p = clamp(elapsed / length, 0, 1);
-        return {out:1-p, in:p};
-    };
+    // 실제 재생 가능한 부분과 관계없이 같은 논리적 길이로 등전력 이득을 계산한다.
+    const gains = (elapsed,length) => equalPowerGains(clamp(elapsed/length,0,1));
     const physicalEnd = (s, f) => !!s.audio.ended || s.audio.currentTime >= f.plan.outPhysicalEnd - EPS;
     const applicable = (view, s, f) => view.session === s && view.crossfade === f &&
         view.fadeCandidate()?.key === f.key && !view.provider.stale && !view.queueUncertain &&
@@ -199,7 +276,11 @@
             f.prepared = p;
             p.audio.volume = .25;
             if (p.fallback || Math.abs(p.audio.volume-.25)>.01) { cancel(this,p.fallback?'fallback-ranges':'volume-unsupported'); return; }
-            const plan = planTransition(this.state().current,candidate.target,s.ranges[s.index],p.ranges[0],
+            // 현재곡 분석값은 고정된 재생 분석을 사용한다. 전체 재생 이력을 다시 복제하지 않는다.
+            const outTrack=(this.provider.transitionState?.()??this.state()).current;
+            f.fadeConfig=fadeConfig(this);
+            const plan = this.auto ? autoTransition(outTrack,candidate.target,s.ranges[s.index],p.ranges[0],
+                s.audio.duration,p.audio.duration) : planTransition(outTrack,candidate.target,s.ranges[s.index],p.ranges[0],
                 s.audio.duration,p.audio.duration,this.fadeDuration());
             if (!plan) { cancel(this,'invalid-transition-plan'); return; }
             f.plan = plan;
@@ -239,7 +320,7 @@
                 const remaining=s.ranges[s.index].end-s.audio.currentTime;
                 // 준비 단계의 일시적 실패만 충분한 여유가 있을 때 한 번 재시도한다.
                 const retry=s.idleFadeRetry;
-                const allowed=remaining>this.fadeDuration()/2+4 && !s.audio.paused &&
+                const allowed=remaining>(f.plan?.length??fadeWindow(this))/2+4 && !s.audio.paused &&
                     (!retry || retry.key!==f.key);
                 if (allowed) s.idleFadeRetry={key:f.key,after:performance.now()+1000};
                 cancel(this,'preload-error:'+String(error?.code||error?.name||'unknown')+':'+String(error?.message||'').slice(0,180),!allowed);
@@ -302,7 +383,7 @@
             this.audioTransition || this.provider.stale || this.pendingSettings?.length) return;
         const remaining = s.ranges[s.index].end-s.audio.currentTime;
         const retry=s.idleFadeRetry;
-        if (!f && remaining > .2 && remaining <= this.fadeDuration()+PRELOAD_LEAD &&
+        if (!f && remaining > .2 && remaining <= fadeWindow(this)+PRELOAD_LEAD &&
             this.fadeFailedKey!==candidate.key && this.canQueueWrite() &&
             (!retry || retry.key!==candidate.key || performance.now()>=retry.after)) this.preloadCrossfade(candidate);
     };
@@ -320,7 +401,7 @@
         if (f && (!applicable(this,s,f) || (s.audio.paused && !(f.phase==='fading' && f.plan && physicalEnd(s,f))))) {
             cancel(this,'state-or-media-changed',false); f = null;
         }
-        if (f && f.phase!=='fading' && f.plan && Math.abs(f.plan.length-this.fadeDuration())>EPS) {
+        if (f && f.phase!=='fading' && f.plan && f.fadeConfig!==fadeConfig(this)) {
             cancel(this,'fade-length-changed',false); f = null;
         }
         if (f?.phase==='ready' && f.plan && s.audio.currentTime >= f.plan.outStart-EPS && this.canQueueWrite()) {
@@ -344,6 +425,8 @@
             cancel(this,'incoming-or-state-invalid'); return fallbackTick(this,s,ended);
         }
         const g = gains(e,f.plan.length);
+        // 화면은 음량 곡선이 아닌 실제 진행률을 사용해 중앙에서 곡명을 전환한다.
+        f.progress=clamp(e/f.plan.length,0,1);
         f.outGain=g.out; f.inGain=g.in;
         this.setAudioVolume(s.audio,g.out); this.setAudioVolume(p,g.in);
         if (e+EPS >= f.plan.delay && !f.started && !f.starting) void startIncoming(this,s,f);

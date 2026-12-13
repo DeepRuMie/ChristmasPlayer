@@ -1619,8 +1619,9 @@ class ChristmasPlayerAudioBase extends ChristmasPlayerServerView {
             // 버퍼링·오류·구간 초과가 발생하면 중첩을 취소하고 기존 곡을 유지한다.
             if(next.paused||next.error||next.seeking||next.readyState<2||next.currentTime>=active.prepared.ranges[0].end-.03){this.cancelCrossfade(true);return}
             const p=Math.max(0,Math.min(1,(s.audio.currentTime-active.start)/(active.end-active.start)));
-            // 1차 선형 볼륨 곡선. 두 곡의 합산 이득이 1을 초과하지 않도록 한다.
-            active.outGain=1-p;active.inGain=p;
+            // 음량과 화면 진행률을 독립적으로 유지한다.
+            const g=equalPowerGains(p);
+            active.progress=p;active.outGain=g.out;active.inGain=g.in;
             this.setAudioVolume(s.audio,active.outGain);this.setAudioVolume(next,active.inGain);
         }
     }
@@ -1672,6 +1673,15 @@ class ChristmasPlayerAudioBase extends ChristmasPlayerServerView {
     }
 }
 
+// STEP 14-2: 음량과 화면 진행률을 분리하고 두 전환에서 등전력 이득을 공유한다.
+function equalPowerGains(progress){
+    const p=Math.max(0,Math.min(1,progress));
+    if(p===0)return {out:1,in:0};
+    if(p===1)return {out:0,in:1};
+    const theta=p*Math.PI/2;
+    return {out:Math.cos(theta),in:Math.sin(theta)};
+}
+
 // STEP 10-5-2A: 오디오 엔진에 읽기 전용 화면 효과만 추가한다.
 class ChristmasPlayerVisualView extends ChristmasPlayerAudioBase {
     clearCoverBlend(){
@@ -1698,7 +1708,7 @@ class ChristmasPlayerVisualView extends ChristmasPlayerAudioBase {
             this.covers?.show(layer,f.target);
         }
         const v=this.coverBlend;
-        const p=f.phase==='fading'?Math.max(0,Math.min(1,f.inGain)):0;
+        const p=f.phase==='fading'?Math.max(0,Math.min(1,f.progress??f.inGain)):0;
         v.layer.style.opacity=String(v.layer.querySelector('.server-cover-image')?p:0);
         if(p>0){
             const track=p<.5?v.outTrack:f.target;
@@ -1741,7 +1751,7 @@ class ChristmasPlayerVisualView extends ChristmasPlayerAudioBase {
 }
 
 // STEP 10-5-2B: 동일 곡 내부의 잘린 구간에만 별도의 전환 계획을 생성한다.
-function planHighlightJoin(track,a,b,auto,manual){
+function highlightJoinCap(track,a,b,auto,manual){
     const structure=track?.analysis?.structure||{},d=structure.downbeats;
     const ordered=x=>Array.isArray(x)&&x.every((t,i)=>Number.isFinite(t)&&t>=0&&(!i||t>x[i-1]));
     if(!ordered(d)||d.length<3||!a||!b||b.start-a.end<.6)return null;
@@ -1757,7 +1767,13 @@ function planHighlightJoin(track,a,b,auto,manual){
         return best&&best.distance<=Math.min(3,best.length/2)?best.length:0;
     };
     const cap=Math.min(span(a.end,true),span(b.start,false),(b.start-a.end)/2,auto?Infinity:Math.max(.5,Math.min(7,Number(manual)||2)));
-    if(cap<.3)return null;
+    return cap>=.3?cap:null;
+}
+function planHighlightJoin(track,a,b,auto,manual){
+    const cap=highlightJoinCap(track,a,b,auto,manual);
+    if(cap===null)return null;
+    const structure=track?.analysis?.structure||{},d=structure.downbeats;
+    const ordered=x=>Array.isArray(x)&&x.every((t,i)=>Number.isFinite(t)&&t>=0&&(!i||t>x[i-1]));
     const beats=structure.beats,positions=structure.beat_positions;
     const grid=ordered(beats)&&Array.isArray(positions)&&beats.length===positions.length?beats.map((t,i)=>({t,beat:positions[i]})):d.map(t=>({t,beat:1}));
     // 대응하는 정박 또는 같은 마디 내 박의 위치가 실제로 일치하는 길이를 찾는다.
@@ -1806,7 +1822,7 @@ class ChristmasPlayerAudioView extends ChristmasPlayerVisualView {
     }
     renderVolume(){
         super.renderVolume();const f=this.highlightJoin;
-        if(f?.phase==='fading'){this.setAudioVolume(f.session.audio,1-f.progress);this.setAudioVolume(f.prepared.audio,f.progress)}
+        if(f?.phase==='fading'){const g=equalPowerGains(f.progress);this.setAudioVolume(f.session.audio,g.out);this.setAudioVolume(f.prepared.audio,g.in)}
     }
     async prepareHighlightJoin(s,plan){
         const f={session:s,index:s.index,plan,phase:'loading',controller:new AbortController(),prepared:null,progress:0};
@@ -1870,7 +1886,8 @@ class ChristmasPlayerAudioView extends ChristmasPlayerVisualView {
             if(audio.paused||audio.error||audio.seeking||audio.readyState<2||Math.abs((audio.currentTime-plan.inStart)-(now-plan.outStart))>.25){this.cancelHighlightJoin(true);return false}
             if(now>=plan.outEnd)return this.finishHighlightJoin(f);
             f.progress=Math.max(0,Math.min(1,(now-plan.outStart)/plan.length));
-            this.setAudioVolume(s.audio,1-f.progress);this.setAudioVolume(audio,f.progress);
+            const g=equalPowerGains(f.progress);
+            this.setAudioVolume(s.audio,g.out);this.setAudioVolume(audio,g.in);
             // 기존 하이라이트 논리 타임라인은 보존한다. 추가 여유 구간은 경계에서 표시가 유지된다.
             this.renderProgress();this.savePlaybackCheckpoint();return true;
         }
