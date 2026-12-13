@@ -231,6 +231,23 @@ export class ApiMusicProvider {
             settings: c.settings, managed: c.managed, state_revision: c.state_revision, cycle: c.cycle,
             navigation: c.navigation, unavailable_song_ids: snap.queue.unavailable_song_ids, stale: this.stale });
     }
+    // 실시간 페이드 확인에서는 현재곡과 예정곡만 복제한다. 전체 상태 조회 계약은 유지한다.
+    transitionState() {
+        const snap = this._snapshot, c = this._control;
+        if (!snap) return { current: null, waiting: [], settings: defaultSettings(), navigation: null };
+        const q = snap.queue, forward = c.navigation?.forward_song_id;
+        const target = forward ? q.waiting.find(row => row.song_id === forward) : q.waiting[0];
+        // 전체 state()와 동일한 필드 우선순위 및 현재곡 분석 고정 규칙을 적용한다.
+        const describe = (row, pinned = false) => {
+            if (!row) return null;
+            const song = (pinned && snap.current_playback_song?.id === row.song_id ? snap.current_playback_song : snap.songs.find(item => item.id === row.song_id)) || {};
+            return { ...song, ...row, song_id: row.song_id, duration: song.audio?.duration ?? row.duration ?? null,
+                playback_durations: song.playback_durations ?? row.playback_durations ?? {},
+                title: row.title ?? song.title ?? "", artist: row.artist ?? song.artist ?? "" };
+        };
+        return clone({ current: describe(q.current, true), waiting: target ? [describe(target)] : [],
+            settings: c.settings, navigation: c.navigation });
+    }
     snapshot() { return this._snapshot ? clone(this._snapshot) : null; }
     member(songId) { return this.state().members.find(row => row.song_id === songId) ?? null; }
 

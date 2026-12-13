@@ -4,6 +4,7 @@ import json
 import random
 
 from backend import playback_manager as pm
+from backend import smart_playback_order as smart
 
 DEFAULT_SETTINGS = {'shuffle_enabled': False, 'repeat_mode': 'none'}
 REPEATS = ('none', 'all', 'one')
@@ -233,11 +234,12 @@ def _new_cycle(db, state, eligible, *, avoid=None, rotate_current=False):
     _c_queue(db, state, eligible, reorder='shuffle' if state['settings']['shuffle_enabled'] else 'membership', avoid=avoid)
 
 
-def _apply(db, state, mode, eligible, *, policy=pm.DEFAULT_POLICY, auto_order=True, shuffle_changed=False):
+def _apply(db, state, mode, eligible, *, policy=pm.DEFAULT_POLICY, auto_order=True, shuffle_changed=False, force_smart=False, defer_smart=False):
     prev = state['selected_mode']
     if mode is not None:
         state['selected_mode'] = pm._mode(mode)
     if state['selected_mode'] == 'C':
+        state['settings'].pop(smart.STATE_KEY, None)
         if prev != 'C' or state['cycle_status'] == 'inactive':
             _new_cycle(db, state, eligible, rotate_current=True)
         elif shuffle_changed:
@@ -251,8 +253,13 @@ def _apply(db, state, mode, eligible, *, policy=pm.DEFAULT_POLICY, auto_order=Tr
         state['cycle_consumed'] = []
         state['settings'].pop('_rotation_locks', None)
         state['settings'].pop('_rotation_version', None)
+        if type(auto_order) is not bool:
+            raise pm.PlaybackError('자동 정렬 여부는 bool이어야 합니다.')
         pm._legacy_sync(db, state['playlist_id'], state['selected_mode'], policy,
-                        auto_order=auto_order, eligible_song_ids=eligible)
+                        auto_order=False, eligible_song_ids=eligible)
+        # 이미 예약한 다음 곡이 있는 첫 전환에서는 신규 경로 생성을 전환 이후로 미룬다.
+        if not defer_smart:
+            smart.sync_queue(db, pm, state, force=force_smart, auto_order=auto_order)
 
 
 def sync(db, pid, mode, eligible, *, policy=pm.DEFAULT_POLICY, auto_order=True):
@@ -373,7 +380,8 @@ def select(db, pid, revision, eligible, *, song_id, playback_id, created_at, tar
         _rotate_finished(state, current)
         pm._finish(db, pid, current['playback_id'], 'SKIPPED', current['created_at'])
     _begin(db, state, song_id, valid)
-    _apply(db, state, None, eligible)
+    # 직접 선택한 곡을 기준으로 순환 경로를 새로 계산한다.
+    _apply(db, state, None, eligible, force_smart=True)
     return _save(db, state, old, before)
 
 
@@ -405,7 +413,9 @@ def advance(db, pid, revision, eligible, *, playback_id, created_at, natural=Fal
         raise pm.PlaybackConflictError('자연 종료할 현재곡이 없습니다.')
     if status is not None and status not in pm.TERMINAL:
         raise pm.PlaybackError('잘못된 종료 상태입니다.')
-    _apply(db, state, mode, eligible, policy=policy, auto_order=auto_order)
+    defer_smart = (expected_next_id is not None and smart.valid_plan(state) is None
+                   and state['selected_mode'] in ('A', 'B'))
+    _apply(db, state, mode, eligible, policy=policy, auto_order=auto_order, defer_smart=defer_smart)
     _, valid = _members(db, pid, eligible)
     current_sid = current['song_id'] if current else None
     mode = state['selected_mode']
@@ -474,7 +484,9 @@ def start(db, pid, mode, eligible, expected_id, expected_at, *, policy=pm.DEFAUL
     state = copy.deepcopy(old)
     if pm._current(db, pid):
         raise pm.PlaybackConflictError('이미 재생 중인 항목이 있습니다.')
-    _apply(db, state, mode, eligible, policy=policy, auto_order=auto_order)
+    defer_smart = (expected_id is not None and smart.valid_plan(state) is None
+                   and state['selected_mode'] in ('A', 'B'))
+    _apply(db, state, mode, eligible, policy=policy, auto_order=auto_order, defer_smart=defer_smart)
     rows = pm._waiting(db, pid)
     if expected_id is not None and (not rows or rows[0]['playback_id'] != expected_id or
                                     (expected_at is not None and rows[0]['created_at'] != expected_at)):
@@ -512,6 +524,9 @@ def queue_changed(db, pid, before):
         locks = state['settings'].get('_rotation_locks', [])
         unlocked = {r['song_id'] for r in pm._waiting(db, pid) if not r['is_locked']}
         state['settings']['_rotation_locks'] = [sid for sid in locks if sid not in unlocked]
+    else:
+        # 드래그로 지정한 실제 순서를 저장하며 자동 재정렬하지 않는다.
+        smart.remember(db, pm, state)
     return _save(db, state, old, before)
 
 
@@ -526,7 +541,7 @@ def view(db, pid, eligible):
     _, forward_sid = _nav_target(state, valid, 1, current_sid)
     waiting = pm._waiting(db, pid)
     completed = [sid for sid in state['cycle_consumed'] if sid != current_sid and sid in valid] if state['selected_mode'] == 'C' else []
-    return {'managed': active, 'settings': {**{k: v for k, v in state['settings'].items() if k not in ('_rotation_locks', '_rotation_version', '_current_analysis_pin')}, 'selected_mode': state['selected_mode']},
+    return {'managed': active, 'settings': {**{k: v for k, v in state['settings'].items() if k not in ('_rotation_locks', '_rotation_version', '_current_analysis_pin', smart.STATE_KEY)}, 'selected_mode': state['selected_mode']},
             'state_revision': state['state_revision'],
             'cycle': {'id': state['cycle_id'], 'status': state['cycle_status'], 'total': len(state['cycle_song_ids']),
                       'consumed': len(state['cycle_consumed']), 'remaining': len(waiting) if state['selected_mode'] == 'C' else 0},

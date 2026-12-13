@@ -4,7 +4,23 @@
 <meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <meta name="theme-color" content="#10251f"><title>JJBY's X-Mas — UI 검증본</title>
 <link rel="stylesheet" href="css/style.css">
+<style>
+    /* 초기 렌더링부터 최종 좌우 정렬을 적용하여 서명과 다른 요소가 이동하지 않도록 한다. */
+    @media not all and (max-aspect-ratio:3/4){
+        #screen .header{left:calc(5.27% - .25cqw)}
+        #screen .song-info,#screen .progress{margin-left:-.98cqw}
+        #screen .transport{left:-.98cqw}
+        #screen .signature{left:5.27%}
+    }
+    /* 서명은 좌측에, 전체화면 아이콘은 기존 우측 경계에 정렬한다. */
+    #screen .signature{text-align:left}
+    #fullscreenBtn{position:absolute;right:calc((1em - max(4.3cqw,44px))/2);top:50%;transform:translateY(-50%);width:max(4.3cqw,44px);height:max(4.3cqw,44px);display:grid;place-items:center;color:#D4BC87;background:transparent;border:0;padding:0;z-index:1;touch-action:manipulation;font-size:inherit}
+    #fullscreenBtn svg{width:1em;height:1em;display:block;pointer-events:none}
+    #fullscreenBtn:disabled{opacity:.35;cursor:default}
+</style>
 <script defer src="js/mock_provider.js"></script><script defer src="js/player.js"></script>
+<script defer src="js/audio_rank_search.js"></script>
+<script defer src="js/crossfade_boundary.js"></script>
 </head>
 <body>
 <main class="screen" id="screen">

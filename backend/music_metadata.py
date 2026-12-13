@@ -19,6 +19,22 @@ class MusicLookupError(Exception):
 
 BASE_URL = 'https://www.googleapis.com/youtube/v3/'
 VIDEO_ID = re.compile(r'^[A-Za-z0-9_-]{11}$')
+# 영상 제목의 MV 표기 및 장시간·반복 재생 표기를 제외한다.
+# 영문 표기는 단어 경계를 사용해 Christmas 같은 정상 곡명이 제외되지 않도록 한다.
+MV_MARKER = re.compile(r'\[\s*mv\s*\]|\(\s*mv\s*\)', re.IGNORECASE)
+REPEAT_MARKER = re.compile(r'시간|반복|(?<![a-z])(?:hours?|hrs?)(?![a-z])', re.IGNORECASE | re.ASCII)
+
+
+# 검색 후보의 가수명 또는 채널명에 방송사 표기가 포함된 경우 제외한다.
+BROADCASTER_MARKER = re.compile(r'KBS|MBC|SBS', re.IGNORECASE | re.ASCII)
+
+
+def _has_mv_marker(row):
+    # 기존 제목 필터를 유지하고, 가수명 및 채널명에 방송사 표기가 있는지도 검사한다.
+    return (any(MV_MARKER.search(value) or REPEAT_MARKER.search(value)
+                for key in ('title', 'video_title') if (value := _text(row.get(key))))
+            or any(BROADCASTER_MARKER.search(_text(row.get(key)))
+                   for key in ('artist', 'channel_name')))
 
 
 def _query(endpoint, params):
@@ -99,8 +115,18 @@ def search_music(query, limit):
     provider = os.environ.get('CHRISTMAS_MUSIC_SEARCH_PROVIDER', 'yt_dlp').strip().lower()
     if provider == 'yt_dlp':
         try:
-            rows = external_music_search.fetch_ytdlp(query, limit)
-            items = external_music_search.rank(query, rows, limit)
+            # 검색 엔진의 순위를 보존한다. 상세 조회는 후보 선택 이후에만 수행한다.
+            enhanced_query = f'{query} "Provided to YouTube"'
+            rows = external_music_search.fetch_ytdlp(enhanced_query, limit, exact_count=True)
+            items, seen = [], set()
+            for row in rows:
+                video_id = row['video_id']
+                if video_id in seen or _has_mv_marker(row):
+                    continue
+                seen.add(video_id)
+                items.append({**row, 'source_url': f'https://music.youtube.com/watch?v={video_id}'})
+                if len(items) >= limit:
+                    break
         except external_music_search.SearchError as error:
             raise MusicLookupError(error.status, str(error)) from None
         return {'query': query, 'total': len(items), 'items': items}
@@ -108,7 +134,9 @@ def search_music(query, limit):
         raise MusicLookupError(503, '음악 검색 공급자 설정이 올바르지 않습니다.')
     items = _query('search', {'part': 'snippet', 'type': 'video', 'videoCategoryId': '10',
                               'q': query, 'maxResults': limit, 'order': 'relevance'})
-    return {'query': query, 'total': len(items), 'items': [_serialize(item) for item in items]}
+    serialized = [_serialize(item) for item in items]
+    items = [row for row in serialized if not _has_mv_marker(row)]
+    return {'query': query, 'total': len(items), 'items': items}
 
 
 def lookup_metadata(url):

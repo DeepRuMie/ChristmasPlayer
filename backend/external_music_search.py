@@ -149,9 +149,10 @@ def rank(query, candidates, limit):
     return result
 
 
-def fetch_ytdlp(query, limit):
+def fetch_ytdlp(query, limit, *, exact_count=False):
     # 검색 전용 추출: 개별 영상 재조회와 음원 다운로드 없이 후보만 수집한다.
-    count = min(50, max(15, limit * 3))
+    # 기존 호출의 여유 후보 수는 유지하고 새 검색 방식에서만 정확한 수를 요청한다.
+    count = limit if exact_count else min(50, max(15, limit * 3))
     command = [sys.executable, '-m', 'yt_dlp', '--ignore-config', '--flat-playlist',
                '--simulate', '--skip-download', '--no-cache-dir', '--dump-single-json',
                '--no-warnings', '--socket-timeout', '4', '--retries', '0', '--extractor-retries', '0',
