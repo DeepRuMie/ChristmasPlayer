@@ -256,3 +256,14 @@ dialog{position:absolute;inset:0;width:46cqw;max-width:90%;max-height:85%;overfl
 @media not all and (max-aspect-ratio:3/4){
     .queue{margin-left:-2.75cqw}
 }
+
+/* STEP 20: 곡 정보 수정 목록에만 적용하는 두 개의 정렬 선택 그룹 */
+.editor-sort-toolbar{display:flex;align-items:center;justify-content:flex-end;gap:.8cqw;margin-bottom:1cqw;flex-wrap:wrap}
+.editor-sort-group{display:flex;align-items:center;background:#152c22;border-radius:2cqw;padding:.2cqw;gap:.1cqw}
+.editor-sort-button{padding:.55cqw 1cqw;border-radius:1.8cqw;font-size:1.22cqw;color:#b7c4b7;white-space:nowrap}
+.editor-sort-button[aria-pressed=true]{background:var(--burgundy);color:#f1d6a1;font-weight:600}
+@media(max-aspect-ratio:3/4){
+    .editor-sort-toolbar{gap:1.5cqw;margin-bottom:2cqw}
+    .editor-sort-group{border-radius:4cqw;padding:.4cqw;gap:.2cqw}
+    .editor-sort-button{font-size:2.7cqw;padding:1.5cqw 2cqw;border-radius:3.6cqw}
+}

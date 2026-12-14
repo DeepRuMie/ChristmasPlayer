@@ -1137,10 +1137,7 @@ class ChristmasPlayerServerView extends ChristmasPlayerPreview {
         const state=this.state(),tracks=state.registered||[...(state.members||[]),...(state.archive||[]),...(state.unavailableArchive||[])];
         const track=tracks.find(t=>t.song_id===this.editSongId);
         if(!track){
-            this.editorFormId=null;body.replaceChildren();
-            if(!tracks.length)body.append(create('div','empty','등록된 곡이 없습니다.'));
-            for(const t of tracks){const row=this.resultRow(t,null,()=>this.openSongEditor(t.song_id));if(t.audio_available===false)row.querySelector('.track-artist').append(create('span','',' · 누락 음원'));body.append(row)}
-            return;
+            this.editorFormId=null;this.renderSongEditorList(body,tracks);return;
         }
         if(this.editorFormId===track.song_id&&body.querySelector('#editTitle')){this.updateEditorJob(track.song_id);return}
         this.editorFormId=track.song_id;body.replaceChildren();
@@ -1176,6 +1173,49 @@ class ChristmasPlayerServerView extends ChristmasPlayerPreview {
         const analysis=create('button','retry','분석');analysis.type='button';analysis.id='reanalyzeBtn';analysis.onclick=()=>this.startReanalysis(track.song_id);
         const status=create('div','note');status.id='reanalysisStatus';form.append(analysis,status);body.append(form);this.updateEditorJob(track.song_id);
         if(!this.panelWriteBusy)this.readAnalysisJob(track.song_id);
+    }
+    // STEP 20: 등록곡 목록의 표시 순서만 변경한다. 서버 수록 순서와 재생 상태는 수정하지 않는다.
+    renderSongEditorList(body,tracks){
+        this.editorSortKey??='added';this.editorSortDirection??='asc';
+        let toolbar=body.querySelector(':scope > .editor-sort-toolbar');
+        let list=body.querySelector(':scope > .editor-sort-list');
+        if(!toolbar||!list){
+            body.replaceChildren();
+            toolbar=create('div','editor-sort-toolbar');
+            const makeGroup=(label,field,options)=>{
+                const group=create('div','editor-sort-group');group.setAttribute('role','group');group.setAttribute('aria-label',label);
+                for(const [value,text] of options){
+                    const button=create('button','editor-sort-button',text);button.type='button';
+                    button.dataset.sortField=field;button.dataset.sortValue=value;
+                    button.onclick=()=>{
+                        if(this[field]===value)return;
+                        this[field]=value;this.renderSongEditor(body);
+                        $('modal').scrollTop=0;
+                    };
+                    group.append(button);
+                }
+                return group;
+            };
+            toolbar.append(makeGroup('정렬 기준','editorSortKey',[['added','추가순'],['title','제목순']]),
+                makeGroup('정렬 방향','editorSortDirection',[['asc','오름차순'],['desc','내림차순']]));
+            list=create('div','editor-sort-list');body.append(toolbar,list);
+        }
+        // 주기적 서버 갱신 시에도 정렬 버튼을 재생성하지 않아 키보드 포커스를 유지한다.
+        for(const button of toolbar.querySelectorAll('button'))button.setAttribute('aria-pressed',String(this[button.dataset.sortField]===button.dataset.sortValue));
+        // 등록 순서는 서버가 제공한 songs.rowid 순서이며 곡 ID의 숫자나 수록 순서로 대체하지 않는다.
+        const ordered=tracks.slice();
+        if(this.editorSortKey==='title'){
+            const collator=new Intl.Collator('ko',{numeric:true,sensitivity:'base'});
+            ordered.sort((a,b)=>collator.compare(a.title??'',b.title??''));
+        }
+        if(this.editorSortDirection==='desc')ordered.reverse();
+        list.replaceChildren();
+        if(!ordered.length)list.append(create('div','empty','등록된 곡이 없습니다.'));
+        for(const t of ordered){
+            const row=this.resultRow(t,null,()=>this.openSongEditor(t.song_id));
+            if(t.audio_available===false)row.querySelector('.track-artist').append(create('span','',' · 누락 음원'));
+            list.append(row);
+        }
     }
     async editorWrite(action,message){
         const status=$('editMessage');const notify=text=>{if(status?.isConnected&&$('modal').open)status.textContent=text;else this.error(text)};
