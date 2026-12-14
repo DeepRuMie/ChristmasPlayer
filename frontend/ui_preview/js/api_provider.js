@@ -412,6 +412,21 @@ export class ApiMusicProvider {
             return this._write("DELETE", `/api/playlist/songs/${playlistItemId}`);
         });
     }
+    async removeCurrent(track, context) {
+        return this._exclusive(async () => {
+            const token = this._context(context);
+            const current = this._snapshot.queue.current;
+            const member = this._snapshot.playlist.items.find(row => row.item_id === track.playlist_item_id);
+            // 스와이프를 시작한 현재곡과 최신 서버 수록 항목이 일치할 때만 요청한다.
+            requireValue(validIdentity(track) && current && sameIdentity(track, current) &&
+                current.song_id === track.song_id && member && member.song_id === track.song_id &&
+                typeof member.added_at === "string" && member.added_at.length > 0,
+                "현재 재생곡 또는 수록 항목이 변경되었습니다.", "STALE_TARGET");
+            return this._write("POST", "/api/playback/remove-current", {
+                ...token, playlist_item_id: member.item_id, song_id: member.song_id, added_at: member.added_at
+            });
+        });
+    }
     async restore(songId) {
         return this._exclusive(async () => {
             // 보관곡 복원은 재생 관리 모드의 활성화와 독립적이다.

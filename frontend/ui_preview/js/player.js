@@ -739,9 +739,10 @@ class ChristmasPlayerServerView extends ChristmasPlayerPreview {
                 const select=create("button","track-select");select.type="button";select.setAttribute("aria-label",t.title+" 재생");select.append(this.thumb(t),this.trackText(t),this.duration(t));
                 const grip=create("button","grip");grip.type="button";grip.setAttribute("aria-label",t.title+" 순서 이동");putIcon(grip,"grip");row.append(select,grip);wrap.append(back,row);
                 if(isCurrent){
-                    // 현재곡은 이동·보관 제스처의 대상이 아니다.
+                    // 현재곡은 순서 이동만 제한하고 수록되어 있으면 일반곡과 같은 스와이프를 허용한다.
                     grip.disabled=true;grip.tabIndex=-1;grip.style.visibility="hidden";
-                    select.onclick=()=>this.select(t);
+                    if(t.playlist_item_id!=null)this.bindSwipe(t,wrap,row,back,select,true);
+                    else select.onclick=()=>this.select(t);
                 }else{
                     this.bindSwipe(t,wrap,row,back,select);if(!row.hasAttribute('data-playback-id')){grip.disabled=true;grip.tabIndex=-1}else this.bindDrag(t,row,grip,list);
                     if(t.audio_available===false){const label=create('span','',' · 누락 음원');label.style.color='#d4bc87';row.querySelector('.track-artist').append(label);}
@@ -875,7 +876,7 @@ class ChristmasPlayerServerView extends ChristmasPlayerPreview {
             return this.provider.move(track,target,token);
         });
     }
-    bindSwipe(track,wrap,row,back,select){
+    bindSwipe(track,wrap,row,back,select,isCurrent=false){
         let start=null,dx=0,axis=null,suppressUntil=0;
         select.onclick=()=>{if(performance.now()>=suppressUntil&&!this.gestureBusy&&!this.queueWriteBusy){if(track.audio_available===false)this.openSongEditor(track.song_id);else this.select(track)}};
         const reset=()=>{row.style.transition='transform .2s ease';row.style.transform='translateX(0)';row.classList.remove('swiping');back.style.opacity=0};
@@ -895,7 +896,8 @@ class ChristmasPlayerServerView extends ChristmasPlayerPreview {
             if(!cancel&&axis==='x'&&Math.abs(dx)>=Math.max(48,wrap.clientWidth*.28)){
                 row.style.transition='transform .2s ease';row.style.transform=`translateX(${Math.sign(dx)*wrap.clientWidth}px)`;
                 // 성공 응답 전에는 수록 항목을 임의로 삭제하지 않는다. 실패하면 원위치한다.
-                await this.queueWrite(()=>this.provider.remove(track.playlist_item_id,track.song_id));
+                if(isCurrent)await this.removeCurrentTrack(track);
+                else await this.queueWrite(()=>this.provider.remove(track.playlist_item_id,track.song_id));
                 reset();
             }else{reset();this.renderQueue()}
         };
@@ -1483,13 +1485,27 @@ class ChristmasPlayerAudioBase extends ChristmasPlayerServerView {
             }finally{if(prepared&&prepared!==this.session)releaseAudio(prepared.audio)}
         });
     }
-    async acceptAudioResult(result,prepared,feedback=false){
+    async removeCurrentTrack(track){
+        // 기존 전환 잠금과 오류 복구 정책을 그대로 사용한다.
+        return this.transport(async()=>{
+            if(playbackIdentity(this.state().current)!==playbackIdentity(track))throw new Error('현재곡이 변경되었습니다. 다시 조작해 주세요.');
+            const context=this.provider.context();
+            const s=this.session,f=this.crossfade;
+            const wasPlaying=!!s&&!s.terminal&&(!s.audio.paused||(f?.phase==='fading'&&f.tailAt!=null));
+            // 수동 다음곡과 동일하게 기존 페이드 예약을 취소한다. 새로운 페이드 정책은 추가하지 않는다.
+            this.cancelCrossfade();
+            const result=await this.provider.removeCurrent(track,context);
+            // 제거는 서버에서 확정되었으므로 다음 음원 준비 실패로 제거를 되돌리지 않는다.
+            await this.acceptAudioResult(result,null,false,{play:wasPlaying});
+        });
+    }
+    async acceptAudioResult(result,prepared,feedback=false,{play=true}={}){
         const track=result.state.current;
         this.applyServerState(result.state);
         if(!track){if(prepared)releaseAudio(prepared.audio);this.discardSession();this.renderCurrent();this.renderQueue();return}
         try{
             if(!prepared||prepared.songId!==track.song_id||prepared.mode!==track.playback_mode||JSON.stringify(prepared.ranges)!==JSON.stringify(audioRanges(track,track.playback_mode,prepared.audio.duration).ranges)){if(prepared)releaseAudio(prepared.audio);prepared=await this.prepareAudio(track,track.playback_mode)}
-            this.attachAudio(prepared,track);await this.playSession(feedback);
+            this.attachAudio(prepared,track);if(play)await this.playSession(feedback);
         }catch(error){
             if(prepared&&prepared!==this.session)releaseAudio(prepared.audio);
             // 전환 후 실제 음원 준비에 실패한 항목은 정상 재생으로 기록하지 않는다.

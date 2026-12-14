@@ -235,3 +235,24 @@ dialog{position:absolute;inset:0;width:46cqw;max-width:90%;max-height:85%;overfl
     .cover-feedback-ring{display:none}
     .cover-feedback-glyph{opacity:.9}
 }
+
+/* STEP 19-2: 모든 트랙의 앨범 커버 좌측 여백을 상하 여백과 맞춘다. */
+/* 선택 버튼에 적용하여 드래그 복제본에도 동일한 여백을 유지한다. */
+.track-select{
+    padding-left:1.025cqw; /* (행 높이 6.35 - 커버 높이 4.3) / 2 */
+}
+/* 인라인 반투명 강조색이 버건디 삭제 배경과 합성되지 않도록 한다. */
+.track[data-current-state="playing"].swiping,
+.track[data-current-state="current"].swiping{
+    background-color:#293c2f!important;
+}
+@media(max-aspect-ratio:3/4){
+    .track-select{
+        padding-left:2cqw; /* (행 높이 13 - 커버 높이 9) / 2 */
+    }
+}
+
+/* STEP 19-3: 가로형 목록의 왼쪽 경계만 넓히고 오른쪽 경계는 유지한다. */
+@media not all and (max-aspect-ratio:3/4){
+    .queue{margin-left:-2.75cqw}
+}

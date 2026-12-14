@@ -1589,6 +1589,12 @@ class PlaybackNextRequest(PlaybackControlRequest):
     next_created_at: str | None = Field(default=None, min_length=1, max_length=64)
 
 
+class PlaybackRemoveCurrentRequest(PlaybackControlRequest):
+    playlist_item_id: StrictInt = Field(ge=1, le=9223372036854775807)
+    song_id: str = Field(min_length=1, max_length=64)
+    added_at: str = Field(min_length=1, max_length=64)
+
+
 @app.get('/api/playback/settings')
 def get_playback_settings(response: Response):
     with data_lock:
@@ -1644,6 +1650,28 @@ def next_playback_song(request: PlaybackNextRequest, response: Response):
             state = playback_state.advance(db, pid, request.expected_revision, eligible,
                 playback_id=request.playback_id, created_at=request.created_at, natural=request.natural,
                 status=request.status, expected_next_id=request.next_playback_id, expected_next_at=request.next_created_at)
+        return playback_response(state, response)
+
+
+@app.post('/api/playback/remove-current')
+def remove_current_playback_song(request: PlaybackRemoveCurrentRequest, response: Response):
+    # 현재곡의 수록 제외와 다음곡 전환을 한 트랜잭션으로 확정한다.
+    # 기존 일반곡 삭제 API와 영구 음원 삭제 정책은 변경하지 않는다.
+    with data_lock:
+        pid = default_playlist_id()
+        with database_manager.transaction(DB_PATH) as db:
+            playback_state.require(db, pid, request.expected_revision)
+            current = playback_state._check_current(db, pid, request.playback_id, request.created_at)
+            member = db.execute('SELECT song_id,added_at FROM playlist_songs WHERE playlist_id=? AND item_id=?',
+                                (pid, request.playlist_item_id)).fetchone()
+            if (current is None or current['song_id'] != request.song_id or member is None
+                    or member['song_id'] != request.song_id or member['added_at'] != request.added_at):
+                raise playback_manager.PlaybackConflictError('현재 재생곡 또는 수록 항목이 변경되었습니다.')
+            # 먼저 수록 관계만 제거해야 한 곡 반복이나 새 주기에서도 제거곡을 선택하지 않는다.
+            playlist_manager.remove_song_in_transaction(db, pid, request.playlist_item_id)
+            eligible, _ = playback_eligibility(db, pid)
+            state = playback_state.advance(db, pid, request.expected_revision, eligible,
+                playback_id=request.playback_id, created_at=request.created_at, natural=False, status='SKIPPED')
         return playback_response(state, response)
 
 
