@@ -16,7 +16,27 @@
     #screen .signature{text-align:left}
     #fullscreenBtn{position:absolute;right:calc((1em - max(4.3cqw,44px))/2);top:50%;transform:translateY(-50%);width:max(4.3cqw,44px);height:max(4.3cqw,44px);display:grid;place-items:center;color:#D4BC87;background:transparent;border:0;padding:0;z-index:1;touch-action:manipulation;font-size:inherit}
     #fullscreenBtn svg{width:1em;height:1em;display:block;pointer-events:none}
-    #fullscreenBtn:disabled{opacity:.35;cursor:default}
+        #fullscreenBtn:disabled{opacity:.35;cursor:default}
+    /* STEP 18-1: 원형 아이콘 버튼의 포커스 테두리를 실제 클릭 영역과 분리해 표시한다. */
+    .focus-ring-host{position:relative}
+    .focus-ring-host:focus-visible{outline:none}
+    .focus-ring-host::after{
+        content:"";position:absolute;left:50%;top:50%;
+        width:var(--focus-ring-size,3.7cqw);height:var(--focus-ring-size,3.7cqw);
+        transform:translate(calc(-50% + var(--focus-ring-shift-x,0cqw)),calc(-50% + var(--focus-ring-shift-y,0cqw)));
+        border:1.5px solid var(--gold);border-radius:50%;box-sizing:border-box;
+        opacity:0;pointer-events:none
+    }
+    .focus-ring-host:focus-visible::after{opacity:1}
+    .focus-ring-host[data-focus-ring-size="sm"]{--focus-ring-size:3.3cqw}
+    .focus-ring-host[data-focus-ring-size="lg"]{--focus-ring-size:4.05cqw}
+    #mute.focus-ring-host{--focus-ring-shift-x:-.22cqw}
+    @media (max-aspect-ratio:3/4){
+        .focus-ring-host::after{width:7cqw;height:7cqw}
+        .focus-ring-host[data-focus-ring-size="sm"]{--focus-ring-size:6.2cqw}
+        .focus-ring-host[data-focus-ring-size="lg"]{--focus-ring-size:7.7cqw}
+        #mute.focus-ring-host{--focus-ring-shift-x:-.4cqw}
+    }
 </style>
 <script defer src="js/mock_provider.js"></script><script defer src="js/player.js"></script>
 <script defer src="js/audio_rank_search.js"></script>
@@ -44,4 +64,61 @@
 <dialog id="modal" aria-labelledby="modalTitle"><div class="modal-head"><h3 id="modalTitle"></h3><button id="modalClose" class="icon-btn" data-icon="x" aria-label="닫기"></button></div><div id="modalBody"></div></dialog>
 <div id="error" class="error" role="alert" hidden></div>
 </main>
+<script>
+(()=>{
+    // STEP 18-1: 포커스 테두리와 포커스 복귀를 독립적으로 보정한다.
+    const focusRingTargets=[
+        ['mute',null],['searchBtn',null],['addBtn',null],['menuBtn',null],['clear','sm'],
+        ['settings',null],['modalClose','sm']
+    ];
+    const queueHeading=()=>document.querySelector('.queue-head h2');
+    const applyFocusRingTargets=()=>{
+        for(const [id,size] of focusRingTargets){
+            const node=document.getElementById(id);
+            if(!node)continue;
+            node.classList.add('focus-ring-host');
+            if(size)node.dataset.focusRingSize=size;
+        }
+    };
+    const moveFocusAfterAddClose=()=>{
+        const heading=queueHeading();
+        if(!heading)return;
+        const previousTabIndex=heading.getAttribute('tabindex');
+        if(previousTabIndex===null)heading.setAttribute('tabindex','-1');
+        heading.focus({preventScroll:true});
+        if(previousTabIndex===null){
+            heading.addEventListener('blur',()=>{
+                if(heading.getAttribute('tabindex')==='-1')heading.removeAttribute('tabindex');
+            },{once:true});
+        }
+    };
+    let pendingAddPanelFocusRelease=false;
+    document.addEventListener('DOMContentLoaded',applyFocusRingTargets,{once:true});
+    if(document.readyState!=='loading')applyFocusRingTargets();
+    const observer=new MutationObserver(()=>applyFocusRingTargets());
+    observer.observe(document.documentElement,{childList:true,subtree:true});
+    document.addEventListener('click',event=>{
+        const trigger=event.target.closest?.('#addConfirm');
+        if(!trigger)return;
+        const modal=document.getElementById('modal');
+        const title=document.getElementById('modalTitle');
+        if(modal?.open&&title?.textContent==='곡 추가')pendingAddPanelFocusRelease=true;
+    },true);
+    document.addEventListener('keydown',event=>{
+        if(event.key!=='Escape')return;
+        const modal=document.getElementById('modal');
+        const title=document.getElementById('modalTitle');
+        if(modal?.open&&title?.textContent==='곡 추가')pendingAddPanelFocusRelease=true;
+    },true);
+    const modal=document.getElementById('modal');
+    modal?.addEventListener('close',()=>{
+        if(!pendingAddPanelFocusRelease)return;
+        pendingAddPanelFocusRelease=false;
+        requestAnimationFrame(()=>{
+            const active=document.activeElement;
+            if(active?.id==='addBtn'||(active&&modal.contains(active)))moveFocusAfterAddClose();
+        });
+    });
+})();
+</script>
 </body></html>
