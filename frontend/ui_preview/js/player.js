@@ -1900,6 +1900,156 @@ class ChristmasPlayerAudioView extends ChristmasPlayerVisualView {
 }
 
 
+// STEP 17: 운영체제 미디어 제어를 기존 재생 엔진에 연결한다.
+// 별도의 재생 객체, 서버 요청, 상시 타이머를 만들지 않는다.
+class ChristmasPlayerSystemMedia {
+    constructor(view,api){
+        this.view=view;this.api=api;this.metadataKey=undefined;this.last=null;
+        this.commitTrack=null;this.commitSource=null;this.pauseRequested=false;this.pauseScheduled=false;
+        // 브라우저별 미지원 명령은 개별적으로 처리한다.
+        for(const action of ['play','pause','previoustrack','nexttrack','seekto']){
+            try{api.setActionHandler(action,detail=>{
+                try{Promise.resolve(this.command(action,detail)).catch(()=>{})}catch(error){/* 시스템 제어 실패를 기존 재생에 전파하지 않는다. */}
+            })}catch(error){/* 해당 명령을 지원하지 않는 환경 */}
+        }
+    }
+    static create(view){
+        try{
+            const api=navigator.mediaSession;
+            return api&&typeof api.setActionHandler==='function'?new ChristmasPlayerSystemMedia(view,api):null;
+        }catch(error){return null}
+    }
+    activeFade(){
+        const f=this.view.crossfade;
+        return f?.phase==='fading'&&f.prepared?f:null;
+    }
+    showingIncoming(){
+        const f=this.activeFade();
+        return !!f&&(f.progress??0)>=.5;
+    }
+    isPlaying(){
+        const v=this.view,s=v.session,f=this.activeFade();
+        const active=p=>!!p&&!p.terminal&&!p.audio.paused&&!p.audio.ended&&!p.audio.error;
+        return active(s)||active(f?.prepared)||active(v.committingAudio)||active(v.highlightJoin?.phase==='fading'?v.highlightJoin.prepared:null)||
+            (!!f&&f.tailAt!=null&&!!s&&!s.terminal);
+    }
+    command(action,detail){
+        const v=this.view,s=v.session;
+        // 전환 확정 중의 일시정지는 잃지 않고 기존 전환이 종료된 후 실행한다.
+        if(action==='pause'){
+            if(v.audioTransition){this.pauseRequested=true;return}
+            this.pauseRequested=false;
+            if(s&&!s.terminal&&this.isPlaying()){
+                // 물리적 끝에 도달한 페이드 꼬리는 기존 경계 처리의 일시정지를 사용한다.
+                if(!s.audio.paused||this.activeFade()?.tailAt!=null)return v.toggleAudio();
+                // 현재 객체가 이미 정지된 경우 토글이 다시 재생시키지 않도록 한다.
+                v.cancelCrossfade();v.syncAudioUI();
+            }
+            return;
+        }
+        if(action==='play'){
+            this.pauseRequested=false;
+            if(!v.audioTransition&&!this.isPlaying())return v.toggleAudio();
+            return;
+        }
+        // 후반 페이드에서는 표시곡과 서버 현재곡이 다르므로 탐색 및 건너뛰기를 잠시 제한한다.
+        if(v.audioTransition||v.committingAudio||this.showingIncoming())return;
+        if(action==='nexttrack')return v.advanceAudio(false);
+        if(action==='previoustrack')return v.previousAudio();
+        if(action==='seekto'&&s&&!s.terminal&&Number.isFinite(detail?.seekTime)){
+            if(Number.isFinite(s.total)&&s.total>0)return v.seekAudio(Math.max(0,Math.min(s.total,detail.seekTime)));
+        }
+    }
+    beginCommit(f){this.commitSource=f.prepared;this.commitTrack=f.target}
+    endCommit(f){
+        if(this.commitSource===f.prepared){this.commitSource=null;this.commitTrack=null}
+        this.sync(true);
+    }
+    frame(){
+        const v=this.view,s=v.session,f=this.activeFade();
+        if(v.committingAudio&&v.committingAudio!==s){
+            return {source:v.committingAudio,track:this.commitSource===v.committingAudio?this.commitTrack:null,alternate:true};
+        }
+        if(this.showingIncoming())return {source:f.prepared,track:f.target,alternate:true};
+        return {source:s,track:null,alternate:false};
+    }
+    publishMetadata(track){
+        let artwork=[];
+        if(track?.song_id&&track.cover_url===`/api/songs/${encodeURIComponent(track.song_id)}/cover`){
+            artwork=[{src:new URL(track.cover_url,location.href).href}];
+        }
+        const key=track?JSON.stringify([track.song_id,track.title,track.artist,artwork]):null;
+        if(key===this.metadataKey)return;
+        if(track&&typeof MediaMetadata!=='function')return;
+        try{
+            this.api.metadata=track?new MediaMetadata({title:track.title||'',artist:track.artist||'',artwork}):null;
+            this.metadataKey=key;
+        }catch(error){/* 메타데이터 오류로 음원 재생을 중단하지 않는다. */}
+    }
+    publishPosition(position){
+        try{if(typeof this.api.setPositionState==='function'){
+            if(position)this.api.setPositionState(position);else this.api.setPositionState();
+        }}catch(error){/* 위치 표시를 지원하지 않는 환경 */}
+    }
+    sync(force=false){
+        try{
+            const v=this.view;
+            if(this.pauseRequested&&!v.audioTransition&&!this.pauseScheduled){
+                this.pauseScheduled=true;
+                // 기존 렌더링 호출 내부에서 재생 함수를 재진입하지 않는다.
+                Promise.resolve().then(()=>{
+                    this.pauseScheduled=false;
+                    if(this.pauseRequested&&!v.audioTransition)return this.command('pause');
+                }).catch(()=>{});
+            }
+            const {source,track,alternate}=this.frame();
+            const now=performance.now(),last=this.last;
+            const playing=this.isPlaying();
+            const duration=source?.total;
+            const valid=!!source&&Number.isFinite(duration)&&duration>0;
+            const position=valid?v.elapsedAudio(source):0;
+            const playbackRate=source?.audio.playbackRate;
+            const rate=Number.isFinite(playbackRate)&&playbackRate>0?playbackRate:1;
+            const actual=valid&&Number.isFinite(position)?Math.max(0,Math.min(duration,position)):0;
+            const changed=!last||last.source!==source||last.audio!==source?.audio||last.alternate!==alternate||last.playing!==playing||last.index!==source?.index||last.seeking!==source?.audio.seeking||last.duration!==duration||last.rate!==rate;
+            const expected=last?last.position+(last.playing?(now-last.at)/1000*last.rate:0):0;
+            // 위치는 최대 초당 한 번 정기 갱신하며 곡/재생/탐색 변경은 즉시 반영한다.
+            if(!force&&!changed&&now-last.at<1000&&Math.abs(actual-expected)<.75)return;
+            let current=track;
+            if(source&&!alternate){
+                const state=v.provider.transitionState?.()??v.state();
+                if(playbackIdentity(state.current)===source.identity)current=state.current;
+                else current=source.highlightTrack??null;
+            }
+            // 실제 재생 세션이 없을 때는 대기곡을 현재 재생곡으로 표시하지 않는다.
+            this.publishMetadata(source?current:null);
+            const playbackState=source?(playing?'playing':'paused'):'none';
+            if(!last||last.playbackState!==playbackState){
+                try{this.api.playbackState=playbackState}catch(error){/* 미지원 상태 표시 */}
+            }
+            if(valid)this.publishPosition({duration,playbackRate:rate,position:actual});
+            else if(!last||last.source)this.publishPosition(null);
+            this.last={source,audio:source?.audio,alternate,playing,playbackState,index:source?.index,seeking:source?.audio.seeking,duration,rate,position:actual,at:now};
+        }catch(error){/* 운영체제 연동 실패가 기존 재생 엔진으로 전파되지 않게 한다. */}
+    }
+}
+
+// 기존 클래스와 외부 크로스페이드 모듈의 수정 지점을 보존한다.
+class ChristmasPlayerSystemMediaView extends ChristmasPlayerAudioView {
+    constructor(provider){
+        super(provider);
+        this.systemMedia=ChristmasPlayerSystemMedia.create(this);
+        this.systemMedia?.sync(true);
+    }
+    renderProgress(){super.renderProgress();this.systemMedia?.sync()}
+    renderPlaying(){super.renderPlaying();this.systemMedia?.sync(true)}
+    async commitCrossfade(s,f){
+        this.systemMedia?.beginCommit(f);
+        try{return await super.commitCrossfade(s,f)}
+        finally{this.systemMedia?.endCommit(f)}
+    }
+}
+
 // HTML 직접 실행은 기존 모의 디자인 검증용, 서버 /player/는 실제 DB 및 음원 재생용이다.
 // 실제 서버 오류가 발생해도 모의 데이터로 자동 전환하지 않는다.
 if(location.protocol==="file:"){
@@ -1907,7 +2057,7 @@ if(location.protocol==="file:"){
 }else{
     // 로딩 실패 시에도 가상의 곡과 가짜 재생 상태를 표시하지 않는다.
     const emptyProvider={state:()=>({current:null,waiting:[],completed:[],history:[],archive:[],requests:[]}),member:()=>null};
-    const view=new ChristmasPlayerAudioView(emptyProvider);
+    const view=new ChristmasPlayerSystemMediaView(emptyProvider);
     import("/player/js/api_provider.js").then(({ApiMusicProvider})=>{
         view.provider=new ApiMusicProvider();return view.initialize();
     }).catch(error=>{
