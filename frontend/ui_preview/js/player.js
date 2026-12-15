@@ -1760,7 +1760,11 @@ class ChristmasPlayerAudioBase extends ChristmasPlayerServerView {
     }
     trackDuration(track,mode){return this.session&&this.session.identity===playbackIdentity(track)?Math.floor(this.session.total):super.trackDuration(track,mode)}
     renderVolume(){super.renderVolume();if(this.session)this.setAudioVolume(this.session.audio,this.crossfade?.outGain??1);if(this.crossfade?.prepared)this.setAudioVolume(this.crossfade.prepared.audio,this.crossfade.inGain??0);if(this.committingAudio)this.setAudioVolume(this.committingAudio.audio)}
-    setAudioVolume(audio,gain=1){audio.volume=Math.max(0,Math.min(1,this.volume/100*gain));audio.muted=this.muted||this.volume===0}
+    setAudioVolume(audio,gain=1){
+        // STEP 25: 표시 볼륨 0~100%를 실제 미디어 볼륨 0~75%에 선형 매핑한다.
+        audio.volume=Math.max(0,Math.min(.75,this.volume/100*.70*gain));
+        audio.muted=this.muted||this.volume===0;
+    }
     renderProgress(){
         const session=this.session;
         const matched=!!session;
