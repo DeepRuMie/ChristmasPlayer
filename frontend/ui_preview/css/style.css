@@ -291,3 +291,44 @@ dialog{position:absolute;inset:0;width:46cqw;max-width:90%;max-height:85%;overfl
         height:8.50cqw;
     }
 }
+
+/* STEP 24-1: 앨범 커버 내부에 단축키 조작 결과만 겹쳐 표시한다. */
+.cover-key-feedback{
+    position:absolute;
+    z-index:2;
+    display:grid;
+    place-items:center;
+    pointer-events:none;
+    color:#fff;
+    font-family:var(--body-font);
+    font-size:1.2cqw;
+    font-weight:550;
+    line-height:1.0;
+    white-space:nowrap;
+}
+.cover-key-feedback[data-kind="seek"]{top:50%;transform:translateY(-50%)}
+.cover-key-feedback[data-kind="seek"][data-direction="back"]{left:3%}
+.cover-key-feedback[data-kind="seek"][data-direction="forward"]{right:3%}
+.cover-key-feedback[data-kind="volume"]{top:3%;left:50%;transform:translateX(-50%)}
+.cover-key-feedback-badge{
+    display:flex;
+    align-items:center;
+    justify-content:center;
+    gap:.45em;
+    padding:.6em .8em;
+    border-radius:2em;
+    background:rgba(0,0,0,.55);
+    border:1px solid rgba(255,255,255,.30);
+    /* 변경 */
+    animation:cover-key-feedback-pop 1.5s ease-out both;  
+}
+.cover-key-feedback[data-kind="seek"] .cover-key-feedback-badge{flex-direction:column;gap:.15em;min-width:3.6em}
+.cover-key-feedback-glyph .icon{width:1.25em;height:1.25em;stroke-width:2}
+@keyframes cover-key-feedback-pop{
+    0%{transform:scale(.85);opacity:0}
+    10%{transform:scale(1);opacity:1}
+    67%{transform:scale(1);opacity:1}
+    100%{transform:scale(1.12);opacity:0}
+}
+@media(max-aspect-ratio:3/4){.cover-key-feedback{font-size:3.1cqw}}
+@media(prefers-reduced-motion:reduce){.cover-key-feedback-badge{animation:none;opacity:1}}

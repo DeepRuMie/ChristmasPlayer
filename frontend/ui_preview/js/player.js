@@ -306,6 +306,78 @@ function bindPlayerFullscreen(reportError){
     sync();
 }
 
+// STEP 24: 기존 버튼과 입력 이벤트를 재사용하는 전역 키보드 단축키.
+function bindPlayerKeyboardShortcuts(view){
+    document.addEventListener('keydown',event=>{
+        // 기존 키보드 조작, 한글 조합, 브라우저 조합키 및 모달의 입력을 우선한다.
+        if(event.defaultPrevented||event.isComposing||event.keyCode===229||event.ctrlKey||event.altKey||event.metaKey||event.shiftKey||$('modal')?.open)return;
+        const target=event.target;
+        if(target instanceof Element){
+            if(target.closest('textarea,select,[role="textbox"]')||target.isContentEditable)return;
+            const input=target.closest('input');
+            if(input&&input.type!=='range')return;
+            // 수동 크로스페이드 슬라이더의 기존 방향키 조작은 유지한다.
+            if(input?.id==='fade'&&event.key.startsWith('Arrow'))return;
+        }
+        const key=event.key;
+        if(!['f','F','F11',' ','Spacebar','ArrowLeft','ArrowRight','ArrowUp','ArrowDown'].includes(key))return;
+        if(key==='f'||key==='F'||key==='F11'){
+            const button=$('fullscreenBtn');
+            // 브라우저가 F11을 페이지에 전달하지 않거나 API가 미지원이면 기본 동작을 막지 않는다.
+            if(!button||button.disabled)return;
+            event.preventDefault();
+            if(!event.repeat&&!view.gestureBusy)button.click();
+            return;
+        }
+        // 방향키의 페이지 스크롤 및 Space의 기본 스크롤/버튼 중복 활성화를 방지한다.
+        event.preventDefault();
+        if(view.gestureBusy)return;
+        if(key===' '||key==='Spacebar'){
+            // 커버 터치와 같은 경로를 사용해 재생 성공 후 기존 피드백을 표시한다.
+            if(!event.repeat)$('cover').click();
+            return;
+        }
+        const seek=key==='ArrowLeft'||key==='ArrowRight';
+        const input=$(seek?'progress':'volume');
+        if(!input||input.disabled)return;
+        const value=Number(input.value),min=Number(input.min),max=Number(input.max);
+        if(![value,min,max].every(Number.isFinite))return;
+        const next=Math.max(min,Math.min(max,value+(key==='ArrowLeft'||key==='ArrowDown'?-5:5)));
+        if(next===value)return;
+        // 표시 타임라인/볼륨의 기존 입력 경로로 전달하여 재생 및 저장 정책을 유지한다.
+        input.value=String(next);
+        input.dispatchEvent(new Event('input',{bubbles:true}));
+        // 기존 입력 함수가 실제로 반영한 값만 표시한다. 거부된 탐색이나 경계에서는 표시하지 않는다.
+        const applied=Number(input.value),delta=applied-value;
+        if(Number.isFinite(applied)&&Math.abs(applied-next)<=.11&&Math.abs(delta)>=.05){
+            showCoverKeyFeedback(seek?'seek':'volume',delta,applied);
+        }
+    });
+}
+
+// STEP 24-1: 단축키 결과를 커버 위에 표시하되 재생 및 포인터 입력에는 관여하지 않는다.
+function showCoverKeyFeedback(kind,delta,applied){
+    const cover=$('cover');if(!cover||!Number.isFinite(delta)||Math.abs(delta)<.05)return;
+    const amount=kind==='seek'?Math.round(Math.abs(delta)*10)/10:Math.round(Math.abs(delta));
+    if(!amount)return;
+    // 같은 종류의 연속 입력은 마지막 효과로 교체하고, 다른 종류는 독립적으로 유지한다.
+    cover.querySelector(`.cover-key-feedback[data-kind="${kind}"]`)?.remove();
+    const feedback=create('span','cover-key-feedback');
+    feedback.dataset.kind=kind;feedback.dataset.direction=delta<0?'back':'forward';
+    feedback.setAttribute('aria-hidden','true');
+    const badge=create('span','cover-key-feedback-badge');
+    const label=create('span','cover-key-feedback-value',kind==='volume'?`${Math.round(applied)}%`:`${delta<0?'-':'+'}${amount}`);
+    // 탐색은 부호와 숫자만 표시하고 음량은 기존 아이콘을 유지한다.
+    if(kind==='volume'){
+        const glyph=create('span','cover-key-feedback-glyph');
+        putIcon(glyph,'volume');badge.append(glyph);
+    }
+    badge.append(label);feedback.append(badge);cover.append(feedback);
+    // 각 요소만 제거하여 빠른 연속 입력에서 이전 타이머가 새 표시를 지우지 않도록 한다.
+    const reduced=window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+    setTimeout(()=>feedback.remove(),reduced?220:1500);
+}
+
 // 확정된 자유 회전 주사위 시안. 실제 곡 선택과는 독립적으로 마지막 회전만 완료한다.
 function createDiceRoll(canvas){
   const ctx=canvas.getContext('2d');
@@ -394,6 +466,7 @@ class ChristmasPlayerPreview {
         if(diceCanvas){this.diceRoll=createDiceRoll(diceCanvas);$('diceRoll').onclick=()=>this.rollRandomTrack();}
         this.bind(); this.snow(); this.clock(); this.renderCurrent(); this.renderQueue(); this.renderMode(); this.renderVolume();
         bindPlayerFullscreen(message=>this.error(message));
+        bindPlayerKeyboardShortcuts(this);
         this.paintRange($("fade"));
         setInterval(()=>this.clock(),1000);
         // 실제 소리는 재생하지 않고 경과시간 표시만 흉내 낸다.
