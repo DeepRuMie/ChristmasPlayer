@@ -306,6 +306,81 @@ function bindPlayerFullscreen(reportError){
     sync();
 }
 
+// 확정된 자유 회전 주사위 시안. 실제 곡 선택과는 독립적으로 마지막 회전만 완료한다.
+function createDiceRoll(canvas){
+  const ctx=canvas.getContext('2d');
+  const faces=[
+    {n:[0,0,1],u:[1,0,0],v:[0,1,0],p:5},
+    {n:[0,0,-1],u:[1,0,0],v:[0,-1,0],p:2},
+    {n:[1,0,0],u:[0,0,-1],v:[0,1,0],p:3},
+    {n:[-1,0,0],u:[0,0,1],v:[0,1,0],p:4},
+    {n:[0,1,0],u:[1,0,0],v:[0,0,-1],p:1},
+    {n:[0,-1,0],u:[1,0,0],v:[0,0,1],p:6}
+  ];
+  const dots={1:[[0,0]],2:[[-1,-1],[1,1]],3:[[-1,-1],[0,0],[1,1]],4:[[-1,-1],[1,-1],[-1,1],[1,1]],5:[[-1,-1],[1,-1],[0,0],[-1,1],[1,1]],6:[[-1,-1],[1,-1],[-1,0],[1,0],[-1,1],[1,1]]};
+  const unit=v=>{const l=Math.hypot(...v);return v.map(x=>x/l);};
+  const mul=([w,x,y,z],[a,b,c,d])=>[w*a-x*b-y*c-z*d,w*b+x*a+y*d-z*c,w*c-x*d+y*a+z*b,w*d+x*c-y*b+z*a];
+  const axisQ=(axis,a)=>{const u=unit(axis),s=Math.sin(a/2);return [Math.cos(a/2),...u.map(x=>x*s)];};
+  const turn=(q,v)=>mul(mul(q,[0,...v]),[q[0],-q[1],-q[2],-q[3]]).slice(1);
+  function slerp(a,b,t){let d=a.reduce((s,x,i)=>s+x*b[i],0);if(d<0){b=b.map(x=>-x);d=-d;}d=Math.min(1,d);if(d>.9995)return unit(a.map((x,i)=>x+(b[i]-x)*t));const h=Math.acos(d),s=Math.sin(h);return unit(a.map((x,i)=>(x*Math.sin((1-t)*h)+b[i]*Math.sin(t*h))/s));}
+  const upper=q=>faces.reduce((a,b)=>turn(q,a.n)[2]>turn(q,b.n)[2]?a:b);
+  let orientation=[1,0,0,0],settled=orientation,frameId=null,generation=0;
+  // 중심을 고정하고 원근 왜곡 없이 보이는 면만 투영한다.
+  function draw(q){
+    ctx.clearRect(0,0,canvas.width,canvas.height);ctx.save();ctx.translate(canvas.width/2,canvas.height/2);ctx.scale(2,2);
+    const visible=faces.map(f=>({...f,N:turn(q,f.n),U:turn(q,f.u),V:turn(q,f.v)})).filter(f=>f.N[2]>.00001).sort((a,b)=>a.N[2]-b.N[2]);
+    for(const f of visible){ctx.save();const r=36;ctx.transform(f.U[0],f.U[1],f.V[0],f.V[1],f.N[0]*r,f.N[1]*r);
+      const c=Math.round(29+12*f.N[2]);ctx.fillStyle=`rgb(${c},${c+27},${c+14})`;ctx.strokeStyle='#dac18b';
+
+      // 주사위 외곽선 두께
+      ctx.lineWidth=5.0;
+
+      // 주사위 모서리 둥글기
+      ctx.beginPath();
+      ctx.roundRect(-r,-r,2*r,2*r,10);
+      ctx.fill();
+      ctx.stroke();
+
+      // 주사위 점 크기 및 간격
+      ctx.fillStyle='#e8d0a0';
+      for(const [x,y] of dots[f.p]){ctx.beginPath();ctx.arc(x*18.5,y*18.5,6,0,Math.PI*2.2);ctx.fill();}ctx.restore();
+    }ctx.restore();
+  }
+  const randomAxis=()=>unit([0,1,2].map(()=> (Math.random()<.5?-1:1)*(.35+Math.random())));
+  function cancel(){
+    generation++;
+    if(frameId!==null)cancelAnimationFrame(frameId);
+    frameId=null;orientation=settled;draw(orientation);
+  }
+  function roll(onComplete){
+    // 이전 프레임 예약을 취소하고 마지막으로 그린 각도부터 새 회전을 시작한다.
+    const token=++generation;
+    if(frameId!==null)cancelAnimationFrame(frameId);
+    const base=orientation,A=randomAxis(),B=randomAxis(),a=(2.3+Math.random()*1.4)*Math.PI,b=(1.1+Math.random()*1.5)*Math.PI;
+    // 서로 다른 사선 축을 연속 합성하여 순간 회전축이 변하도록 한다.
+    const free=t=>{const e=1-Math.pow(1-t,2.3);return unit(mul(mul(axisQ(B,b*e),axisQ(A,a*e)),base));};
+    const end=free(1),n=turn(end,upper(end).n),tilt=Math.acos(Math.max(-1,Math.min(1,n[2])));
+    // 가장 위쪽인 면을 수평으로 맞춘다.
+    const flat=tilt<1e-8?end:unit(mul(axisQ([n[1],-n[0],0],tilt),end));
+    // 윗면의 모서리를 가장 가까운 가로·세로 방향에 맞춘다.
+    const uAxis=turn(flat,upper(flat).u),yaw=Math.atan2(uAxis[1],uAxis[0]);
+    const correction=Math.round(yaw/(Math.PI/2))*(Math.PI/2)-yaw;
+    const target=unit(mul(axisQ([0,0,1],correction),flat));
+    let start=null;
+    function frame(now){
+      if(token!==generation)return;
+      if(start===null)start=now;
+      const t=Math.min(1,(now-start)/1000),u=Math.max(0,(t-.50)/.50),blend=u*u*(3-2*u);
+      orientation=slerp(free(t),target,blend);draw(orientation);
+      if(t<1){frameId=requestAnimationFrame(frame);return;}
+      orientation=target;settled=target;draw(target);frameId=null;onComplete();
+    }
+    frameId=requestAnimationFrame(frame);
+  }
+  draw(orientation);
+  return {roll,cancel};
+}
+
 class ChristmasPlayerPreview {
     constructor(provider, { readOnly = false } = {}) {
         this.readOnly=readOnly;
@@ -315,6 +390,8 @@ class ChristmasPlayerPreview {
         this.playing=!readOnly; this.repeat=0; this.shuffled=false; this.position=readOnly?0:52; this.searchOpen=false;
         this.panel=null; this.errorTimer=null; this.gestureBusy=false; this.cycleEnded=false;
         document.querySelectorAll("[data-icon]").forEach(e=>putIcon(e,e.dataset.icon));
+        const diceCanvas=$('diceCanvas');
+        if(diceCanvas){this.diceRoll=createDiceRoll(diceCanvas);$('diceRoll').onclick=()=>this.rollRandomTrack();}
         this.bind(); this.snow(); this.clock(); this.renderCurrent(); this.renderQueue(); this.renderMode(); this.renderVolume();
         bindPlayerFullscreen(message=>this.error(message));
         this.paintRange($("fade"));
@@ -461,7 +538,43 @@ class ChristmasPlayerPreview {
         else{this.cycleEnded=false;this.position=0;this.renderProgress()}
     }
     renderVolume(){$("volume").value=this.muted?0:this.volume;this.paintRange($("volume"));putIcon($("mute"),this.muted||this.volume===0?"mute":"volume");$("mute").setAttribute("aria-label",this.muted?"음소거 해제":"음소거")}
-    renderMode(){const original=this.mode==="C";document.querySelectorAll("[data-mode]").forEach(b=>b.setAttribute("aria-pressed",String(b.dataset.mode===this.mode)));$("cfStatus").textContent="크로스페이드 · "+(original?"OFF":"ON");$("cfStatus").style.color=original?"#718478":"";$("autoGroup").classList.toggle("dim",original);$("auto").disabled=original;$("auto").setAttribute("aria-checked",String(this.auto&&!original));$("fade").disabled=this.auto||original;$("fadeGroup").classList.toggle("dim",this.auto||original);$("originalControls").style.visibility=original?"visible":"hidden";$("originalControls").inert=!original;putIcon($("repeat"),this.repeat===2?"repeat1":"repeat");$("repeat").classList.toggle("active",this.repeat!==0);$("repeat").setAttribute("aria-label",["반복 없음","전체 반복","한 곡 반복"][this.repeat]);$("shuffle").classList.toggle("active",this.shuffled);$("shuffle").setAttribute("aria-pressed",String(this.shuffled))}
+    renderDiceMode(original){
+        const controls=$('originalControls'),button=$('diceRoll');
+        if(!button){controls.style.visibility=original?'visible':'hidden';controls.inert=!original;return;}
+        controls.style.visibility='visible';controls.inert=false;
+        controls.classList.toggle('dice-mode',!original);button.hidden=original;
+        if(this.diceMode!==this.mode){this.diceRoll?.cancel();this.diceMode=this.mode;}
+    }
+    diceCandidates(){
+        const state=this.state(),current=state.current?.song_id;
+        const missing=new Set(state.unavailable_song_ids||[]),seen=new Set();
+        // A/B 대기열은 재생 가능한 수록곡 전체에서 현재곡을 뺀 목록이다.
+        return (state.waiting||[]).filter(track=>{
+            if(!track.song_id||track.song_id===current||track.audio_available===false||missing.has(track.song_id)||seen.has(track.song_id))return false;
+            seen.add(track.song_id);return true;
+        });
+    }
+    canRollDice(){
+        if(this.mode!=='A'&&this.mode!=='B')return false;
+        if(this.diceSelecting||this.gestureBusy||this.audioTransition)return false;
+        return !this.readOnly||this.canQueueWrite();
+    }
+    rollRandomTrack(){
+        if(!this.diceRoll||!this.canRollDice())return;
+        if(!this.diceCandidates().length){this.error('무작위로 선택할 다른 곡이 없습니다.');return;}
+        const mode=this.mode;
+        this.diceRoll.roll(async()=>{
+            // 마지막 회전이 끝났을 때의 실제 상태만 사용한다. 이전 클릭은 요청을 보내지 않는다.
+            if(this.mode!==mode||!this.canRollDice()){return;}
+            const tracks=this.diceCandidates();
+            if(!tracks.length){this.error('무작위로 선택할 다른 곡이 없습니다.');return;}
+            const track=tracks[Math.floor(Math.random()*tracks.length)];
+            this.diceSelecting=true;
+            try{await this.select(track)}catch(error){this.error(error.message||'무작위 곡 선택에 실패했습니다.');}
+            finally{this.diceSelecting=false;}
+        });
+    }
+    renderMode(){const original=this.mode==="C";document.querySelectorAll("[data-mode]").forEach(b=>b.setAttribute("aria-pressed",String(b.dataset.mode===this.mode)));$("cfStatus").textContent="크로스페이드 · "+(original?"OFF":"ON");$("cfStatus").style.color=original?"#718478":"";$("autoGroup").classList.toggle("dim",original);$("auto").disabled=original;$("auto").setAttribute("aria-checked",String(this.auto&&!original));$("fade").disabled=this.auto||original;$("fadeGroup").classList.toggle("dim",this.auto||original);this.renderDiceMode(original);putIcon($("repeat"),this.repeat===2?"repeat1":"repeat");$("repeat").classList.toggle("active",this.repeat!==0);$("repeat").setAttribute("aria-label",["반복 없음","전체 반복","한 곡 반복"][this.repeat]);$("shuffle").classList.toggle("active",this.shuffled);$("shuffle").setAttribute("aria-pressed",String(this.shuffled))}
     search(open){this.searchOpen=open;$("searchWrap").classList.toggle("open",open);$("searchWrap").inert=!open;$("searchBtn").classList.toggle("active",open);$("searchBtn").setAttribute("aria-expanded",String(open));if(open){this.closePopups();$("filter").focus()}else{$("filter").value="";$("filter").blur();this.renderQueue()}}
     closePopups(){$("menu").hidden=true;$("settingsPanel").hidden=true;$("menuBtn").setAttribute("aria-expanded","false");$("settings").setAttribute("aria-expanded","false")}
     togglePopup(id){const show=$(id).hidden;this.closePopups();$(id).hidden=!show;$(id==="menu"?"menuBtn":"settings").setAttribute("aria-expanded",String(show))}
@@ -717,6 +830,14 @@ class ChristmasPlayerServerView extends ChristmasPlayerPreview {
         const waiting=state.waiting||[],ids=new Set(waiting.map(t=>t.song_id));
         return [...waiting,...(state.unavailable||[]).filter(t=>!ids.has(t.song_id))];
     }
+    queueDisplayRows(state){
+        const rows=this.queueRows(state),pending=this.pendingQueueOrder;
+        // 서버의 실제 대기열과 재생 후보는 변경하지 않고 표시용 순서만 적용한다.
+        if(!pending||pending.mode!==state.settings?.selected_mode||pending.current!==playbackIdentity(state.current)||pending.rotation!==Array.isArray(state.rotation))return rows;
+        const byId=new Map(rows.map(t=>[t.song_id,t]));
+        if(rows.length!==pending.ids.length||byId.size!==rows.length||pending.ids.some(id=>!byId.has(id)))return rows;
+        return pending.ids.map(id=>byId.get(id));
+    }
     renderQueue(){
         // 제스처 중인 DOM을 상태 갱신으로 이동하거나 제거하지 않는다.
         if(this.gestureBusy)return;
@@ -724,7 +845,7 @@ class ChristmasPlayerServerView extends ChristmasPlayerPreview {
         const state=this.state(),matches=t=>matchesTrack(t,key);
         const current=state.current,preview=!current?this.displayTrack():null;
         // 현재곡은 대기곡과 구분해 한 번만 표시한다. 미리보기는 기존 대기 행을 강조한다.
-        const waiting=this.queueRows(state).filter(t=>t.song_id!==current?.song_id&&matches(t));
+        const waiting=this.queueDisplayRows(state).filter(t=>t.song_id!==current?.song_id&&matches(t));
         const rows=[...(current&&matches(current)?[current]:[]),...waiting],desired=[];
         const existing=new Map([...list.children].filter(node=>node.serverRowKey!==undefined).map(node=>[node.serverRowKey,node]));
         for(const t of rows){
@@ -787,17 +908,22 @@ class ChristmasPlayerServerView extends ChristmasPlayerPreview {
             !this.gestureBusy&&!this.addWriteBusy&&!this.panelWriteBusy&&!this.panelRefreshBusy&&
             !this.queueUncertain&&!this.addUncertain&&!this.panelUncertain&&!this.pendingSettings?.length;
     }
-    async queueWrite(action){
+    async queueWrite(action,{optimisticOrder=null}={}){
         if(!this.canQueueWrite()){
             this.error('다른 요청을 처리 중이거나 최신 상태를 확인할 수 없습니다. 다시 확인해 주세요.');
             this.renderQueue();return;
         }
         this.queueWriteBusy=true;
         try{
+            // 드래그 종료와 같은 실행 흐름에서 먼저 화면을 갱신한다.
+            if(optimisticOrder){this.pendingQueueOrder=optimisticOrder;this.renderQueue()}
             const result=await action();
+            this.pendingQueueOrder=null;
             this.applyServerState(result.state);
             this.statusFailures=0;this.scheduleStatusRefresh();
         }catch(error){
+            // 실패 또는 충돌 시 예정 순서를 버리고 조회 가능한 서버 상태로 복구한다.
+            this.pendingQueueOrder=null;
             if(error.committed||error.outcomeUnknown){
                 // 변경 결과 미확정 시 다른 변경까지 차단하고 자동 재전송하지 않는다.
                 this.queueUncertain=true;this.addUncertain=true;this.panelUncertain=true;
@@ -806,7 +932,7 @@ class ChristmasPlayerServerView extends ChristmasPlayerPreview {
             if(!this.provider.stale&&this.provider.initialized)this.applyServerState(this.provider.state());
             this.error(error.message||'대기열 변경에 실패했습니다.');
         }finally{
-            this.queueWriteBusy=false;
+            this.pendingQueueOrder=null;this.queueWriteBusy=false;
             this.renderQueue();this.renderMode();this.addFormUpdate?.();
             if($('modal').open&&this.panel!=='add')this.renderPanel();
         }
@@ -861,20 +987,78 @@ class ChristmasPlayerServerView extends ChristmasPlayerPreview {
             if($('modal').open&&this.panel!=='add')this.renderPanel();
         }
     }
-    async moveTrack(track,target,context){
-        return this.queueWrite(async()=>{
-            let token=context;
-            // 첫 명시적 이동에서만 관리 모드를 활성화한다. 조회만으로는 활성화하지 않는다.
-            if(!this.provider.managed){
-                const before=this.state().waiting;
-                const result=await this.provider.settings({},token);
-                const after=result.state.waiting;
-                const sameQueue=before.length===after.length&&before.every((row,i)=>row.playback_id===after[i].playback_id&&row.created_at===after[i].created_at);
-                if(!sameQueue)throw new Error('재생 관리 활성화로 대기 순서가 변경되었습니다. 새 목록에서 다시 이동해 주세요.');
-                token=this.provider.context();
+    // STEP 21-1: 순서 이동만 저장 중 추가 조작을 허용한다. 다른 쓰기 잠금은 유지한다.
+    canQueueMove(){
+        if(!this.queueMoveActive)return this.canQueueWrite();
+        return this.provider.initialized&&!this.provider.stale&&!this.gestureBusy&&
+            !this.audioTransition&&!this.addWriteBusy&&!this.panelWriteBusy&&!this.panelRefreshBusy&&
+            !this.queueUncertain&&!this.addUncertain&&!this.panelUncertain&&!this.pendingSettings?.length;
+    }
+    queueMoveSignature(state,rows=this.queueRows(state)){
+        return JSON.stringify([state.settings?.selected_mode,playbackIdentity(state.current),Array.isArray(state.rotation),
+            rows.map(t=>[t.song_id,t.playback_id??null,t.created_at??null,t.playlist_item_id??null,t.audio_available??null])]);
+    }
+    moveTrack(track,target){
+        if(!this.canQueueMove()){this.renderQueue();return false}
+        const state=this.state(),rows=this.queueDisplayRows(state),rotation=Array.isArray(state.rotation);
+        const from=rows.findIndex(t=>t.song_id===track.song_id),to=rows.findIndex(t=>t.song_id===target.song_id);
+        if(from<0||to<0||from===to||track.song_id===state.current?.song_id||target.song_id===state.current?.song_id||
+            (!rotation&&(rows[from].playback_id==null||rows[to].playback_id==null))){this.renderQueue();return false}
+        const before=this.queueMoveSignature(state,rows),next=[...rows];
+        next.splice(to,0,next.splice(from,1)[0]);
+        // 사용자가 본 순서를 기준으로 모든 이동을 보존하며, 서버 전송은 한 건씩 실행한다.
+        (this.queueMoves??=[]).push({from:track.song_id,to:target.song_id,before,after:this.queueMoveSignature(state,next)});
+        this.pendingQueueOrder={ids:next.map(t=>t.song_id),mode:state.settings?.selected_mode,current:playbackIdentity(state.current),rotation};
+        this.renderQueue();
+        if(!this.queueMoveActive)this.flushQueueMoves();
+        return true;
+    }
+    async flushQueueMoves(){
+        if(this.queueMoveActive||!this.queueMoves?.length)return;
+        this.queueMoveActive=true;this.queueWriteBusy=true;
+        try{
+            while(this.queueMoves.length){
+                const move=this.queueMoves[0];
+                let state=this.state();
+                if(this.provider.stale||this.queueMoveSignature(state)!==move.before)throw new Error('서버 목록이 변경되어 대기 중인 순서 이동을 취소했습니다.');
+                // 첫 명시적 이동의 기존 관리 모드 활성화 정책을 유지한다.
+                if(!this.provider.managed){
+                    const before=state.waiting;
+                    const result=await this.provider.settings({},this.provider.context(false));
+                    state=result.state;
+                    const after=state.waiting;
+                    const sameQueue=before.length===after.length&&before.every((row,i)=>row.playback_id===after[i].playback_id&&row.created_at===after[i].created_at);
+                    if(!sameQueue||this.queueMoveSignature(state)!==move.before)throw new Error('재생 관리 활성화로 대기 순서가 변경되었습니다. 새 목록에서 다시 이동해 주세요.');
+                }
+                const rows=this.queueRows(state),track=rows.find(t=>t.song_id===move.from),target=rows.find(t=>t.song_id===move.to);
+                if(!track||!target)throw new Error('이동할 곡이 변경되었습니다.');
+                // 이전 요청 완료 후의 최신 식별자와 상태 번호로 다음 이동을 저장한다.
+                const result=await this.provider.move(track,target,this.provider.context());
+                if(this.queueMoveSignature(result.state)!==move.after||
+                    (Number.isSafeInteger(result.response?.state_revision)&&result.response.state_revision!==result.state.state_revision)){
+                    throw new Error('서버 순서가 예상과 달라 남은 이동을 취소했습니다. 최신 목록을 확인해 주세요.');
+                }
+                this.queueMoves.shift();
+                // 중간 응답에서는 마지막 사용자 조작 결과를 계속 표시한다.
+                if(!this.queueMoves.length)this.pendingQueueOrder=null;
+                this.applyServerState(result.state);
             }
-            return this.provider.move(track,target,token);
-        });
+            this.statusFailures=0;this.scheduleStatusRefresh();
+        }catch(error){
+            // 실패한 요청과 아직 전송하지 않은 요청은 자동 재전송하지 않는다.
+            this.queueMoves.length=0;this.pendingQueueOrder=null;
+            this.queueMoveFailureEpoch=(this.queueMoveFailureEpoch||0)+1;
+            if(error.committed||error.outcomeUnknown){
+                this.queueUncertain=true;this.addUncertain=true;this.panelUncertain=true;
+                this.statusFailures=0;this.scheduleStatusRefresh(true);
+            }
+            if(!this.provider.stale&&this.provider.initialized)this.applyServerState(this.provider.state());
+            this.error(error.message||'순서 변경에 실패했습니다. 대기 중인 이동을 취소했습니다.');
+        }finally{
+            this.pendingQueueOrder=null;this.queueMoveActive=false;this.queueWriteBusy=false;
+            this.renderQueue();this.renderMode();this.addFormUpdate?.();
+            if($('modal').open&&this.panel!=='add')this.renderPanel();
+        }
     }
     bindSwipe(track,wrap,row,back,select,isCurrent=false){
         let start=null,dx=0,axis=null,suppressUntil=0;
@@ -906,19 +1090,24 @@ class ChristmasPlayerServerView extends ChristmasPlayerPreview {
     }
     bindDrag(track,row,grip,list){
         grip.addEventListener('pointerdown',e=>{
-            if(e.button!==0||!this.canQueueWrite())return;
-            e.preventDefault();e.stopPropagation();const context=this.provider.context(false);this.gestureBusy=true;
+            if(e.button!==0||!this.canQueueMove())return;
+            e.preventDefault();e.stopPropagation();
+            const state=this.state(),signature=this.queueMoveSignature(state,this.queueDisplayRows(state));
+            const epoch=this.queueMoveFailureEpoch||0;this.gestureBusy=true;
             floatQueueDrag(e,row,grip,list,target=>{
                 this.gestureBusy=false;
-                const to=target&&this.queueRows().find(t=>t.song_id===target.dataset.songId);
-                if(to)this.moveTrack(track,to,context);else this.renderQueue();
+                const latest=this.state(),rows=this.queueDisplayRows(latest);
+                // 드래그 도중 앞선 저장이 실패하거나 서버 목록이 바뀌면 오래된 조작은 폐기한다.
+                if(epoch!==(this.queueMoveFailureEpoch||0)||signature!==this.queueMoveSignature(latest,rows)){this.renderQueue();return}
+                const to=target&&rows.find(t=>t.song_id===target.dataset.songId);
+                if(to)this.moveTrack(track,to);else this.renderQueue();
             });
         });
-        grip.addEventListener('keydown',async e=>{
-            if(!['ArrowUp','ArrowDown'].includes(e.key))return;e.preventDefault();if(!this.canQueueWrite())return;
-            const waiting=this.queueRows().filter(t=>Array.isArray(this.state().rotation)||t.playback_id!=null),index=waiting.findIndex(t=>t.song_id===track.song_id);
+        grip.addEventListener('keydown',e=>{
+            if(!['ArrowUp','ArrowDown'].includes(e.key))return;e.preventDefault();if(!this.canQueueMove())return;
+            const state=this.state(),waiting=this.queueDisplayRows(state).filter(t=>Array.isArray(state.rotation)||t.playback_id!=null),index=waiting.findIndex(t=>t.song_id===track.song_id);
             const target=index>=0?waiting[index+(e.key==='ArrowUp'?-1:1)]:null;
-            if(target){await this.moveTrack(track,target,this.provider.context(false));$('tracks').querySelector(`[data-song-id="${track.song_id}"] .grip`)?.focus()}
+            if(target&&this.moveTrack(track,target))$('tracks').querySelector(`[data-song-id="${track.song_id}"] .grip`)?.focus();
         });
     }
     // 검색 및 신청은 재생 제어와 독립적으로 실행한다. 기존 모의 UI의 마크업만 재사용한다.

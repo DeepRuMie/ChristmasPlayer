@@ -17,25 +17,38 @@
     #fullscreenBtn{position:absolute;right:calc((1em - max(4.3cqw,44px))/2);top:50%;transform:translateY(-50%);width:max(4.3cqw,44px);height:max(4.3cqw,44px);display:grid;place-items:center;color:#D4BC87;background:transparent;border:0;padding:0;z-index:1;touch-action:manipulation;font-size:inherit}
     #fullscreenBtn svg{width:1em;height:1em;display:block;pointer-events:none}
         #fullscreenBtn:disabled{opacity:.35;cursor:default}
-    /* STEP 18-1: 원형 아이콘 버튼의 포커스 테두리를 실제 클릭 영역과 분리해 표시한다. */
-    .focus-ring-host{position:relative}
+    /* STEP 22-2: 포커스 원과 호버 배경, 포인터 판정 영역을 같은 원으로 통일한다. */
+    .focus-ring-host{position:relative;isolation:isolate;pointer-events:none}
+    .focus-ring-host > *{pointer-events:none}
     .focus-ring-host:focus-visible{outline:none}
-    .focus-ring-host::after{
+    /* 기존 버튼의 타원형 호버 배경은 제거하고 원형 배경만 표시한다. */
+    .focus-ring-host:hover:not(:disabled){background:transparent}
+    .focus-ring-host::before,.focus-ring-host::after{
         content:"";position:absolute;left:50%;top:50%;
         width:var(--focus-ring-size,3.7cqw);height:var(--focus-ring-size,3.7cqw);
         transform:translate(calc(-50% + var(--focus-ring-shift-x,0cqw)),calc(-50% + var(--focus-ring-shift-y,0cqw)));
-        border:1.5px solid var(--gold);border-radius:50%;box-sizing:border-box;
-        opacity:0;pointer-events:none
+        border-radius:50%;box-sizing:border-box;
     }
-    .focus-ring-host:focus-visible::after{opacity:1}
+    /* 아이콘 뒤쪽에만 호버 배경을 표시한다. */
+    .focus-ring-host::before{z-index:-1;pointer-events:none;background:transparent}
+    .focus-ring-host:hover:not(:disabled)::before{background:#ffffff0a}
+    /* 투명한 원도 실제 버튼의 포인터 입력을 받는다. 키보드 포커스는 원래 버튼에 유지한다. */
+    .focus-ring-host::after{border:1.5px solid transparent;pointer-events:auto}
+    .focus-ring-host:focus-visible::after{border-color:var(--gold)}
+    .focus-ring-host:disabled::after{pointer-events:none}
     .focus-ring-host[data-focus-ring-size="sm"]{--focus-ring-size:3.3cqw}
     .focus-ring-host[data-focus-ring-size="lg"]{--focus-ring-size:4.05cqw}
-    #mute.focus-ring-host{--focus-ring-shift-x:-.22cqw}
+    /* STEP 22-1: 버튼보다 넓은 캔버스와 SVG 도형의 실제 중심에 포커스 원을 맞춘다. */
+    #diceRoll.focus-ring-host{--focus-ring-shift-x:.15cqw}
+    #mute.focus-ring-host{--focus-ring-shift-x:calc(-.22cqw + 2.9cqw / 48)}
+    #mute.focus-ring-host:has(svg path[d*="M17 9l6 6"]){--focus-ring-shift-x:calc(-.22cqw + 2.9cqw / 24)}
     @media (max-aspect-ratio:3/4){
-        .focus-ring-host::after{width:7cqw;height:7cqw}
+        .focus-ring-host::before,.focus-ring-host::after{width:7cqw;height:7cqw}
         .focus-ring-host[data-focus-ring-size="sm"]{--focus-ring-size:6.2cqw}
         .focus-ring-host[data-focus-ring-size="lg"]{--focus-ring-size:7.7cqw}
-        #mute.focus-ring-host{--focus-ring-shift-x:-.4cqw}
+        #diceRoll.focus-ring-host{--focus-ring-shift-x:.75cqw}
+        #mute.focus-ring-host{--focus-ring-shift-x:calc(-.4cqw + 4.5cqw / 48)}
+        #mute.focus-ring-host:has(svg path[d*="M17 9l6 6"]){--focus-ring-shift-x:calc(-.4cqw + 4.5cqw / 24)}
     }
 </style>
 <script defer src="js/mock_provider.js"></script><script defer src="js/player.js"></script>
@@ -51,7 +64,7 @@
 <button type="button" class="cover" id="cover" aria-label="일시정지"><span class="cover-frame"><span data-icon="snow"></span><span id="coverArtist">TWICE</span><span id="coverTitle">Merry &amp; Happy</span><svg viewBox="0 0 100 80" class="tree" aria-hidden="true"><path d="M50 4 25 35H38L12 65H88L62 35H75Z" fill="#254e39" stroke="#d8bd87"/><path d="M45 65H55V78H45Z" fill="#c8b184"/><g fill="#e4cc96"><circle cx="50" cy="23" r="2.5"/><circle cx="30" cy="55" r="2.5"/><circle cx="68" cy="52" r="2.5"/></g></svg></span></button>
 <div class="song-info"><h2 id="songTitle">Merry &amp; Happy</h2><p id="songArtist">TWICE</p></div>
 <div class="progress"><input id="progress" type="range" min="0" max="190" step="1" value="52" aria-label="재생 위치"><div class="times"><span id="elapsed">0:52</span><span id="duration">3:10</span></div></div>
-<div class="transport"><div class="primary-controls"><button class="icon-btn previous" id="previous" data-icon="previous" aria-label="이전곡"></button><button class="icon-btn play" id="play" data-icon="pause" aria-label="일시정지"></button><button class="icon-btn next" id="next" data-icon="next" aria-label="다음곡"></button></div><div class="secondary-controls" id="originalControls"><button class="icon-btn" id="repeat" data-icon="repeat" aria-label="반복 없음"></button><button class="icon-btn" id="shuffle" data-icon="shuffle" aria-label="셔플" aria-pressed="false"></button></div><div class="volume-controls"><button class="icon-btn" id="mute" data-icon="volume" aria-label="음소거"></button><input id="volume" type="range" min="0" max="100" value="80" aria-label="볼륨"></div></div>
+<div class="transport"><div class="primary-controls"><button class="icon-btn previous" id="previous" data-icon="previous" aria-label="이전곡"></button><button class="icon-btn play" id="play" data-icon="pause" aria-label="일시정지"></button><button class="icon-btn next" id="next" data-icon="next" aria-label="다음곡"></button></div><div class="secondary-controls" id="originalControls"><button class="icon-btn" id="diceRoll" type="button" aria-label="무작위 기준곡 선택" title="무작위 기준곡 선택" hidden><canvas id="diceCanvas" width="272" height="272" aria-hidden="true"></canvas></button><button class="icon-btn" id="repeat" data-icon="repeat" aria-label="반복 없음"></button><button class="icon-btn" id="shuffle" data-icon="shuffle" aria-label="셔플" aria-pressed="false"></button></div><div class="volume-controls"><button class="icon-btn" id="mute" data-icon="volume" aria-label="음소거"></button><input id="volume" type="range" min="0" max="100" value="80" aria-label="볼륨"></div></div>
 </section>
 <section class="queue" aria-label="다음 트랙"><div class="queue-head"><h2>다음 트랙</h2><button class="icon-btn" id="searchBtn" data-icon="search" aria-label="검색" aria-expanded="false"></button><button class="icon-btn" id="menuBtn" data-icon="more" aria-label="더보기" aria-expanded="false"></button></div>
 <div class="search-wrap" id="searchWrap" inert><div class="search-inner"><div class="search-field"><input id="filter" type="text" placeholder="곡 제목 및 가수 검색" aria-label="다음 트랙 검색" autocomplete="off"><button class="icon-btn" id="clear" data-icon="x" aria-label="검색어 삭제 및 닫기"></button></div></div></div>
@@ -69,7 +82,7 @@
     // STEP 18-1: 포커스 테두리와 포커스 복귀를 독립적으로 보정한다.
     const focusRingTargets=[
         ['mute',null],['searchBtn',null],['addBtn',null],['menuBtn',null],['clear','sm'],
-        ['settings',null],['modalClose','sm']
+        ['settings',null],['modalClose','sm'],['diceRoll',null]
     ];
     const queueHeading=()=>document.querySelector('.queue-head h2');
     const applyFocusRingTargets=()=>{
