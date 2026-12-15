@@ -1735,10 +1735,14 @@ function setPlaybackCheckpoint(track,position){
     if(!track||!Number.isFinite(position)||position<0)return;
     try{localStorage.setItem(PLAYBACK_CHECKPOINT_KEY,JSON.stringify({signature:checkpointSignature(track),position}))}catch(error){/* 저장소 제한은 재생을 차단하지 않는다. */}
 }
-function positionMedia(s,position){
+function resolveMediaPosition(s,position){
     let remaining=Math.max(0,Math.min(position,s.total-0.01));let index=0;
     while(index<s.ranges.length-1&&remaining>=s.ranges[index].end-s.ranges[index].start){remaining-=s.ranges[index].end-s.ranges[index].start;index++}
-    s.index=index;s.audio.currentTime=s.ranges[index].start+remaining;
+    return {index,time:s.ranges[index].start+remaining};
+}
+function positionMedia(s,position){
+    const target=resolveMediaPosition(s,position);
+    s.index=target.index;s.audio.currentTime=target.time;
 }
 function waitForMedia(audio,ready,events,timeout=15000,signal=null){
     return new Promise((resolve,reject)=>{
@@ -1787,24 +1791,99 @@ class ChristmasPlayerAudioBase extends ChristmasPlayerServerView {
         audio.volume=Math.max(0,Math.min(.2,this.volume/100*.2*gain));
         audio.muted=this.muted||this.volume===0;
     }
+    // STEP 27-4: 곡 간 페이드의 분석 종료점부터 수신 음원의 논리 시간을 표시한다.
+    // 서버의 현재곡, 탐색 대상, 재생 체크포인트는 실제 인계 전까지 변경하지 않는다.
+    incomingTimelineSession(){
+        const s=this.session,f=this.crossfade,p=f?.prepared;
+        const valid=x=>!!x&&Number.isFinite(x.total)&&x.total>0&&!x.terminal&&!x.audio.error;
+        const committing=this.committingAudio;
+        if(valid(committing)&&committing!==s&&(!s||s.terminal==='ended'))return committing;
+        if(!s||s.terminal||!['A','B'].includes(s.mode)||f?.phase!=='fading'||
+            f.outgoing!==s||!f.started||!valid(p)||p.audio.paused||p.audio.ended||
+            s.index!==s.ranges.length-1||!f.plan)return null;
+        const end=s.ranges[s.index].end;
+        // 실제 종료점과 물리적 끝 이후의 논리 페이드 꼬리를 모두 처리한다.
+        return s.audio.currentTime>=end-.001||f.tailAt!=null?p:null;
+    }
     renderProgress(){
-        const session=this.session;
+        const session=this.session,incoming=this.incomingTimelineSession();
         const matched=!!session;
-        const track=matched?null:this.displayTrack();
-        const max=matched?session.total:this.trackDuration(track,track?.playback_mode||this.state().settings?.selected_mode||this.mode);
-        const pos=matched?this.elapsedAudio(session):Math.min(max,readPlaybackCheckpoint(this.state().current));
+        const track=matched||incoming?null:this.displayTrack();
+        const logicalMax=matched?session.total:incoming?incoming.total:this.trackDuration(track,track?.playback_mode||this.state().settings?.selected_mode||this.mode);
+        const pos=matched?this.elapsedAudio(session):incoming?0:Math.min(logicalMax,readPlaybackCheckpoint(this.state().current));
         this.position=pos;
-        $('progress').max=Math.max(max,1);$('progress').value=Math.min(pos,max);
-        $('elapsed').textContent=formatTime(pos);$('duration').textContent=formatTime(max);this.paintRange($('progress'));
+        const logicalDisplay=this.highlightDisplayPosition(session,pos);
+        const max=incoming?incoming.total:logicalMax;
+        const display=incoming?this.elapsedAudio(incoming):logicalDisplay;
+        const progress=$('progress'),elapsed=$('elapsed'),duration=$('duration');
+        // 다음곡 표시 중 이전곡을 잘못 탐색하지 않도록 실제 인계 완료까지만 입력을 제한한다.
+        progress.disabled=!!incoming;
+        progress.max=Math.max(max,1);progress.value=Math.min(display,max);
+        const elapsedText=formatTime(display),durationText=formatTime(max);
+        if(elapsed.textContent!==elapsedText)elapsed.textContent=elapsedText;
+        if(duration.textContent!==durationText)duration.textContent=durationText;
+        this.paintRange(progress);
+    }
+    // STEP 27-3-3: 내부 페이드부터 다음 구간 끝까지 동일한 수신 음원의 실제 시계를 사용한다.
+    // 표시 총길이와 논리 위치는 유지한다. 페이드 시간은 다음 구간의 표시 길이에 분산한다.
+    highlightDisplayPosition(s,logical){
+        const clear=()=>{this.highlightDisplayBridge=null;return logical};
+        if(!s||s.mode!=='B'||s.fallback||s.terminal||s.audio.error||s.audio.seeking)return clear();
+        const f=this.highlightJoin;
+        let b=this.highlightDisplayBridge;
+        if(f?.phase==='fading'&&f.session===s&&f.index===s.index&&f.prepared?.audio){
+            if(b?.join!==f){
+                const r=s.ranges[s.index+1],start=f.plan.inStart;
+                if(!r||!Number.isFinite(start)||start>=r.start||r.end<=r.start)return clear();
+                const boundary=s.ranges.slice(0,s.index+1).reduce((sum,r)=>sum+r.end-r.start,0);
+                b={join:f,source:s,audio:f.prepared.audio,index:s.index+1,range:r,
+                    start,boundary,length:r.end-r.start,span:r.end-start};
+                this.highlightDisplayBridge=b;
+            }
+            if(b.audio.error||b.audio.seeking||b.audio.ended||b.audio.paused)return clear();
+        }else if(!b||s.audio!==b.audio||s.index!==b.index||s.identity!==b.source.identity||s.ranges!==b.source.ranges)return clear();
+        const t=b.audio.currentTime;
+        if(!Number.isFinite(t))return clear();
+        // 인계 전후 같은 물리 시각을 동일한 값으로 변환한다. 추정 시간이나 추가 타이머는 사용하지 않는다.
+        const fraction=Math.max(0,Math.min(1,(t-b.start)/b.span));
+        return Math.min(s.total,b.boundary+b.length*fraction);
     }
     elapsedAudio(s=this.session){
         if(!s)return 0;if(s.terminal)return s.total;
         const r=s.ranges[s.index];return Math.max(0,Math.min(s.total,s.ranges.slice(0,s.index).reduce((sum,x)=>sum+x.end-x.start,0)+Math.max(0,Math.min(r.end-r.start,s.audio.currentTime-r.start))));
     }
     seekAudio(position,{duringTransition=false}={}){
-        const s=this.session;if(!s||s.terminal||(!duringTransition&&this.audioTransition)||s.identity!==playbackIdentity(this.state().current)){this.renderProgress();return}
-        this.cancelCrossfade();positionMedia(s,position);this.renderProgress();
+        const s=this.session;if(!s||s.terminal||(!duringTransition&&(this.audioTransition||this.incomingTimelineSession()))||s.identity!==playbackIdentity(this.state().current)){this.renderProgress();return}
+        // 사용자 탐색은 기존 논리 시간 좌표를 사용하며 이전 표시 보정을 폐기한다.
+        this.highlightDisplayBridge=null;
+        const target=resolveMediaPosition(s,position);
+        const retained=!duringTransition&&this.retainPreparedSeek(s,target);
+        if(!retained)this.cancelCrossfade();
+        try{s.index=target.index;s.audio.currentTime=target.time}
+        catch(error){if(retained)this.cancelCrossfade();throw error}
+        this.renderProgress();
         if(!s.audio.seeking)this.savePlaybackCheckpoint(true);
+    }
+    // STEP 27-1: 탐색 전후에 동일한 전환을 사용할 수 있는 준비 완료 음원만 보존한다.
+    retainPreparedSeek(s,target){
+        if(s.audio.paused||s.audio.error||this.audioTransition||s.fallback||
+            target.index!==s.index||!Number.isFinite(target.time))return false;
+        const f=this.crossfade,h=this.highlightJoin;
+        const ready=x=>x?.phase==='ready'&&x.prepared?.audio.paused&&
+            !x.prepared.audio.error&&!x.prepared.audio.seeking&&x.prepared.audio.readyState>=2&&
+            Number.isFinite(x.plan?.outStart)&&target.time<=x.plan.outStart;
+        if(!h&&ready(f)&&f.outgoing===s&&s.index===s.ranges.length-1&&
+            ['A','B'].includes(s.mode)&&this.fadeCandidate()?.key===f.key&&
+            f.fadeConfig===(this.auto?'auto':`manual:${this.fadeDuration()}`)&&
+            !this.provider.stale&&!this.queueUncertain&&!this.addUncertain&&!this.panelUncertain&&
+            !this.pendingSettings?.length&&f.plan.outStart-target.time<=25){
+            f.seekRetained=true;return true;
+        }
+        if(!f&&ready(h)&&s.mode==='B'&&h.session===s&&h.index===s.index&&
+            s.index<s.ranges.length-1&&h.plan===this.highlightPlan(s)&&h.plan.outStart-target.time<=8){
+            h.seekRetained=true;return true;
+        }
+        return false;
     }
     async prepareAudio(track,mode,{signal=null}={}){
         if(!track||track.audio_available===false||!track.song_id)throw new Error('재생 가능한 음원이 없습니다.');
@@ -1882,14 +1961,22 @@ class ChristmasPlayerAudioBase extends ChristmasPlayerServerView {
                     (state.settings.repeat_mode==='one'&&state.current?.playback_mode==='C'&&available.some(t=>t.song_id===state.current?.song_id))))));
     }
     syncAudioUI(){this.playing=!!this.session&&!this.session.audio.paused&&!this.session.terminal;this.renderPlaying();this.renderProgress();this.renderQueue()}
-    attachAudio(prepared,track){
+    attachAudio(prepared,track,{internalHandoff=false}={}){
+        const old=this.session,wasPlaying=this.playing;
+        const same=internalHandoff&&old&&old.mode==='B'&&prepared.mode===old.mode&&prepared.ranges===old.ranges&&
+            prepared.index===old.index+1&&old.identity===playbackIdentity(track)&&prepared.audio!==old.audio;
+        const sameMetadata=same&&old.highlightTrack&&['title','artist','color','cover_url'].every(k=>old.highlightTrack[k]===track[k]);
         this.discardSession();const s=prepared;this.session=s;s.identity=playbackIdentity(track);this.activeMode=track.playback_mode;
+        if(same)this.playing=!s.audio.paused&&!s.terminal;
         this.setAudioVolume(s.audio);
         for(const event of ['playing','pause','seeked'])s.audio.addEventListener(event,()=>{if(this.session===s){this.syncAudioUI();this.savePlaybackCheckpoint(true)}});
         s.audio.addEventListener('timeupdate',()=>{if(this.session===s)this.mediaTick()});
         s.audio.addEventListener('ended',()=>{if(this.session===s)this.mediaTick(true)});
         s.audio.addEventListener('error',()=>{if(this.session===s&&!s.terminal){this.cancelCrossfade();s.terminal='error';s.audio.pause();this.syncAudioUI();this.error('재생 중 음원 오류가 발생했습니다.');this.finishAudioError(s)}});
-        this.renderCurrent();this.renderQueue();this.connectionLabel('연결됨','실제 음원 재생 · 구간 적용');this.savePlaybackCheckpoint(true);
+        // 동일 곡 내부 인계에서는 커버와 목록 전체를 다시 갱신하지 않는다. 실제 상태가 바뀌면 기존 갱신을 수행한다.
+        if(sameMetadata){this.renderProgress();this.renderPlaying();if(wasPlaying!==this.playing)this.renderQueue()}
+        else{this.renderCurrent();this.renderQueue()}
+        this.connectionLabel('연결됨','실제 음원 재생 · 구간 적용');this.savePlaybackCheckpoint(true);
         if(s.fallback)this.error('분석 구간이 없어 원곡으로 대체 재생합니다.',{label:'분석',run:()=>this.startReanalysisFromWarning(track.song_id)});
     }
     async playSession(feedback=false){
@@ -2138,7 +2225,7 @@ class ChristmasPlayerAudioBase extends ChristmasPlayerServerView {
             await this.acceptAudioResult(result,p,false,{transitionFrom:this.queueFadeHandled===f?null:s.songId});
         },{natural:true});
         clearInterval(guardTimer);p.audio.removeEventListener('timeupdate',guard);this.committingAudio=null;
-        if(this.session!==p)releaseAudio(p.audio);
+        if(this.session!==p){releaseAudio(p.audio);this.renderProgress()}
         if(!ok&&this.session===s){this.setAudioVolume(s.audio);this.syncAudioUI()}
         else this.renderPlaying();
     }
@@ -2147,7 +2234,10 @@ class ChristmasPlayerAudioBase extends ChristmasPlayerServerView {
         if(!s.audio.paused||ended){
             const range=s.ranges[s.index];
             if(ended||(!s.audio.seeking&&s.audio.currentTime>=range.end)){
-                if(s.index+1<s.ranges.length){s.index++;s.audio.currentTime=s.ranges[s.index].start;if(ended)this.playSession()}
+                if(s.index+1<s.ranges.length){
+                    if(s.mode==='B')recordHighlightJoin('direct-skip',s,null,s.highlightFailedIndex===s.index?'fade-failed':s.highlightPlan?'fade-not-completed':'no-plan');
+                    s.index++;s.audio.currentTime=s.ranges[s.index].start;if(ended)this.playSession();
+                }
                 else{
                     const f=this.crossfade;
                     if(f?.phase==='fading'&&!f.prepared.audio.paused&&!f.prepared.audio.error&&f.prepared.audio.currentTime<f.prepared.ranges[0].end&&this.fadeCandidate()?.key===f.key&&this.canQueueWrite()&&!this.audioTransition){this.commitCrossfade(s,f);return}
@@ -2260,6 +2350,8 @@ class ChristmasPlayerVisualView extends ChristmasPlayerAudioBase {
     }
     mediaTick(ended=false){
         super.mediaTick(ended);
+        // 서버 확정 중 기존 세션이 종료되어도 수신 음원의 실제 위치 표시를 이어 간다.
+        if(this.committingAudio&&this.committingAudio!==this.session&&this.incomingTimelineSession())this.renderProgress();
         if(this.crossfade||this.coverBlend)this.safeCoverBlend();
         const f=this.crossfade;
         if(f?.phase==='fading')this.safeQueueFade(f,f.progress??f.inGain);
@@ -2312,10 +2404,32 @@ function planHighlightJoin(track,a,b,auto,manual){
     // 자동 모드에서는 맞는 박이 없을 때 기존 구간 이동을 사용한다.
     return auto?null:{length:cap,outStart:a.end,outEnd:a.end+cap,inStart:b.start-cap,inEnd:b.start,beat:null};
 }
+// STEP 27-3: 내부 구간 전환의 진단은 메모리에만 보존하며 재생을 기다리게 하지 않는다.
+const highlightDiagnostics=[];
+function recordHighlightJoin(type,s,f=null,reason=''){
+    try{
+        const a=s?.audio,b=f?.prepared?.audio;
+        highlightDiagnostics.push({at:new Date().toISOString(),type,reason,songId:s?.songId??null,
+            title:s?.highlightTrack?.title??null,artist:s?.highlightTrack?.artist??null,index:s?.index??null,
+            range:s?.ranges?.[s.index]??null,nextRange:s?.ranges?.[s.index+1]??null,plan:f?.plan??s?.highlightPlan??null,
+            phase:f?.phase??null,outTime:a?.currentTime??null,inTime:b?.currentTime??null,
+            outReady:a?.readyState??null,inReady:b?.readyState??null,outSeeking:a?.seeking??null,inSeeking:b?.seeking??null,
+            outPaused:a?.paused??null,inPaused:b?.paused??null,progress:f?.progress??null});
+        if(highlightDiagnostics.length>240)highlightDiagnostics.shift();
+    }catch(error){/* 진단 실패를 재생에 전파하지 않는다. */}
+}
+window.ChristmasPlayerHighlightDiagnostics=Object.freeze({
+    read:()=>JSON.parse(JSON.stringify(highlightDiagnostics)),
+    download:()=>{
+        const blob=new Blob([JSON.stringify(highlightDiagnostics,null,2)],{type:'application/json'});
+        const url=URL.createObjectURL(blob),a=document.createElement('a');
+        a.href=url;a.download='highlight_diagnostics.json';a.click();setTimeout(()=>URL.revokeObjectURL(url),1000);
+    }
+});
 class ChristmasPlayerAudioView extends ChristmasPlayerVisualView {
-    attachAudio(prepared,track){
+    attachAudio(prepared,track,options={}){
         prepared.highlightTrack=track;
-        super.attachAudio(prepared,track);
+        super.attachAudio(prepared,track,options);
     }
     highlightPlan(s){
         const key=JSON.stringify([s.index,this.auto,this.fade]);
@@ -2324,8 +2438,9 @@ class ChristmasPlayerAudioView extends ChristmasPlayerVisualView {
         }
         return s.highlightPlan;
     }
-    cancelHighlightJoin(failed=false){
+    cancelHighlightJoin(failed=false,reason=''){
         const f=this.highlightJoin;if(!f)return;
+        recordHighlightJoin('cancel',f.session,f,reason||(failed?'failed':'state-or-control'));
         this.highlightJoin=null;
         if(failed)f.session.highlightFailedIndex=f.index;
         f.controller.abort();
@@ -2343,7 +2458,7 @@ class ChristmasPlayerAudioView extends ChristmasPlayerVisualView {
     }
     async prepareHighlightJoin(s,plan){
         const f={session:s,index:s.index,plan,phase:'loading',controller:new AbortController(),prepared:null,progress:0};
-        this.highlightJoin=f;
+        this.highlightJoin=f;recordHighlightJoin('prepare',s,f);
         try{
             const track=s.highlightTrack;
             // 동일한 등록 음원에서 뒤쪽 여유 구간만 미리 준비한다. 서버 재생 상태는 변경하지 않는다.
@@ -2351,31 +2466,46 @@ class ChristmasPlayerAudioView extends ChristmasPlayerVisualView {
             const p=await super.prepareAudio(preview,'B',{signal:f.controller.signal});
             if(this.highlightJoin!==f){releaseAudio(p.audio);return}
             f.prepared=p;p.audio.volume=.25;
-            if(p.fallback||Math.abs(p.audio.volume-.25)>.01){this.cancelHighlightJoin(true);return}
-            this.setAudioVolume(p.audio,0);f.phase='ready';
-        }catch(error){if(this.highlightJoin===f)this.cancelHighlightJoin(true)}
+            if(p.fallback||Math.abs(p.audio.volume-.25)>.01){this.cancelHighlightJoin(true,p.fallback?'fallback-ranges':'volume-unsupported');return}
+            this.setAudioVolume(p.audio,0);f.phase='ready';recordHighlightJoin('ready',s,f);
+        }catch(error){if(this.highlightJoin===f)this.cancelHighlightJoin(true,'prepare-error:'+String(error?.message||error).slice(0,180))}
     }
     async beginHighlightJoin(f){
         if(this.highlightJoin!==f||f.phase!=='ready')return;
-        f.phase='starting';
+        f.phase='starting';recordHighlightJoin('start-request',f.session,f);
         try{
             this.setAudioVolume(f.prepared.audio,0);await f.prepared.audio.play();
             if(this.highlightJoin!==f){releaseAudio(f.prepared.audio);return}
             const s=f.session;
-            if(this.session!==s||s.audio.paused||s.audio.seeking||s.audio.currentTime>f.plan.outStart+.20){this.cancelHighlightJoin(true);return}
-            f.phase='fading';
-        }catch(error){if(this.highlightJoin===f)this.cancelHighlightJoin(true)}
+            if(this.session!==s||s.audio.paused||s.audio.seeking||s.audio.currentTime>f.plan.outStart+.20){this.cancelHighlightJoin(true,'start-state-or-late');return}
+            f.phase='fading';recordHighlightJoin('fade-start',s,f);
+        }catch(error){if(this.highlightJoin===f)this.cancelHighlightJoin(true,'play-error:'+String(error?.message||error).slice(0,180))}
     }
     finishHighlightJoin(f){
         const s=f.session,p=f.prepared,track=this.state().current;
-        if(this.session!==s||playbackIdentity(track)!==s.identity||p.audio.paused||p.audio.error||p.audio.currentTime<f.plan.inEnd-.25||p.audio.currentTime>=s.ranges[s.index+1].end){this.cancelHighlightJoin(true);return false}
-        // 기존 세션 ID·구간 배열·모드를 그대로 보존하고 미디어 객체만 교체한다.
-        if(p.audio.currentTime<f.plan.inEnd)p.audio.currentTime=f.plan.inEnd;
+        if(this.session!==s||playbackIdentity(track)!==s.identity||p.audio.paused||p.audio.error||p.audio.ended||p.audio.seeking||p.audio.readyState<2||p.audio.currentTime<f.plan.inEnd-.25||p.audio.currentTime>=s.ranges[s.index+1].end){this.cancelHighlightJoin(true,'handoff-invalid');return false}
+        // 허용 범위 안에서 이미 재생 중인 음원을 다시 탐색하지 않는다. 실제 위치로 그대로 인계한다.
+        // 인계 직전 오차는 진단에만 기록하고 분석 구간 및 기존 허용 오차는 변경하지 않는다.
+        recordHighlightJoin('handoff',s,f,'delta-ms:'+Math.round((p.audio.currentTime-f.plan.inEnd)*1000));
+        // STEP 27-3-1: 기존 객체의 pause/load 전에 다음 구간을 정상 음량으로 확보한다.
+        this.setAudioVolume(p.audio,1);this.setAudioVolume(s.audio,0);
+        // 마지막 표시 기준을 인계 전에 확정한다. 음량 및 객체 해제 순서는 STEP 27-3-1 그대로 유지한다.
+        this.highlightDisplayPosition(s,this.elapsedAudio(s));
         this.highlightJoin=null;
-        this.attachAudio({...s,audio:p.audio,index:s.index+1,terminal:false,playPending:false,highlightPlanKey:null,highlightFailedIndex:null},track);
+        const handoffAt=performance.now();
+        this.attachAudio({...s,audio:p.audio,index:s.index+1,terminal:false,playPending:false,highlightPlanKey:null,highlightFailedIndex:null},track,{internalHandoff:true});
+        recordHighlightJoin('handoff-ui',s,f,'attach-ms:'+Math.round(performance.now()-handoffAt));
         return true;
     }
     highlightTick(s,ended){
+        const retained=this.highlightJoin;
+        if(retained?.seekRetained){
+            // 탐색이 진행 중인 동안에만 준비 완료 음원을 폐기하지 않는다.
+            if(s?.audio.seeking&&!ended&&!s.audio.paused&&!s.audio.error&&!s.terminal&&
+                !this.audioTransition&&!this.crossfade&&retained.phase==='ready'&&
+                retained.session===s&&retained.index===s.index&&retained.plan===this.highlightPlan(s))return true;
+            delete retained.seekRetained;
+        }
         // 최종 구간과 원곡/리믹스에는 기존 STEP 10-5-1 경로만 적용한다.
         if(!s||s.mode!=='B'||s.fallback||s.terminal||s.index>=s.ranges.length-1||ended||s.audio.paused||s.audio.seeking||this.audioTransition||this.crossfade){
             this.cancelHighlightJoin();return false;
@@ -2386,26 +2516,46 @@ class ChristmasPlayerAudioView extends ChristmasPlayerVisualView {
         const now=s.audio.currentTime,remaining=plan.outStart-now;
         if(!f){if(remaining>.15&&remaining<=8)this.prepareHighlightJoin(s,plan);return false}
         if(f.phase==='loading'){
-            if(remaining<=.035)this.cancelHighlightJoin(true);
+            if(remaining<=.035)this.cancelHighlightJoin(true,'prepare-late');
             return false;
         }
         if(f.phase==='ready'){
             if(remaining>.035)return false;
-            if(now>plan.outStart+.12){this.cancelHighlightJoin(true);return false}
-            this.beginHighlightJoin(f);return true;
+            if(now>plan.outStart+.12){this.cancelHighlightJoin(true,'fade-start-late');return false}
+            this.beginHighlightJoin(f);this.renderProgress();return true;
         }
         if(f.phase==='starting'){
-            if(now>plan.outStart+.20){this.cancelHighlightJoin(true);return false}
-            return true;
+            if(now>plan.outStart+.20){this.cancelHighlightJoin(true,'play-start-late');return false}
+            this.renderProgress();return true;
         }
         if(f.phase==='fading'){
             const audio=f.prepared.audio;
-            if(audio.paused||audio.error||audio.seeking||audio.readyState<2||Math.abs((audio.currentTime-plan.inStart)-(now-plan.outStart))>.25){this.cancelHighlightJoin(true);return false}
+            const tickAt=performance.now();
+            if(f.displayTickAt!=null&&tickAt-f.displayTickAt>150)recordHighlightJoin('timeline-tick-gap',s,f,Math.round(tickAt-f.displayTickAt)+'ms');
+            f.displayTickAt=tickAt;
+            if(audio.paused||audio.error||audio.seeking||audio.readyState<2||audio.ended){
+                this.cancelHighlightJoin(true,audio.error?'incoming-error':audio.ended?'incoming-ended':audio.paused?'incoming-paused':audio.seeking?'incoming-seeking':'incoming-buffering');return false;
+            }
+            const drift=(audio.currentTime-plan.inStart)-(now-plan.outStart);
+            const delta=audio.currentTime-plan.inEnd;
+            // 종료 시점의 늦은 틱으로 상대 오차가 커져도, 다음 음원이 정상 경계에 도달했다면 폐기하지 않는다.
+            // 실제 경계 기준 ±250ms만 허용하며 버퍼링/탐색/오류 및 다음 구간 초과는 기존대로 차단한다.
+            const boundaryReady=Math.abs(delta)<=.25&&audio.currentTime<s.ranges[s.index+1].end;
+            if(now>=plan.outEnd&&boundaryReady){
+                if(Math.abs(drift)>.25)recordHighlightJoin('handoff-recovered',s,f,'end-drift-ms:'+Math.round(drift*1000));
+                return this.finishHighlightJoin(f);
+            }
+            // 종료 150ms 이내에 다음 음원이 먼저 경계에 도달한 경우에만 조기 인계를 허용한다.
+            if(Math.abs(drift)>.25&&now>=plan.outEnd-.15&&boundaryReady&&delta>=0){
+                recordHighlightJoin('handoff-recovered',s,f,'early-drift-ms:'+Math.round(drift*1000));
+                return this.finishHighlightJoin(f);
+            }
+            if(Math.abs(drift)>.25){this.cancelHighlightJoin(true,'incoming-drift');return false}
             if(now>=plan.outEnd)return this.finishHighlightJoin(f);
             f.progress=Math.max(0,Math.min(1,(now-plan.outStart)/plan.length));
             const g=equalPowerGains(f.progress);
             this.setAudioVolume(s.audio,g.out);this.setAudioVolume(audio,g.in);
-            // 기존 하이라이트 논리 타임라인은 보존한다. 추가 여유 구간은 경계에서 표시가 유지된다.
+            // 표시와 실제 논리 시간은 분리하고 종료 인계 전후 수신 음원의 시계를 유지한다.
             this.renderProgress();this.savePlaybackCheckpoint();return true;
         }
         return false;

@@ -258,10 +258,10 @@
     // 실제 재생 가능한 부분과 관계없이 같은 논리적 길이로 등전력 이득을 계산한다.
     const gains = (elapsed,length) => equalPowerGains(clamp(elapsed/length,0,1));
     const physicalEnd = (s, f) => !!s.audio.ended || s.audio.currentTime >= f.plan.outPhysicalEnd - EPS;
-    const applicable = (view, s, f) => view.session === s && view.crossfade === f &&
+    const applicable = (view, s, f, allowSeeking=false) => view.session === s && view.crossfade === f &&
         view.fadeCandidate()?.key === f.key && !view.provider.stale && !view.queueUncertain &&
         !view.addUncertain && !view.panelUncertain && !view.audioTransition &&
-        !view.pendingSettings?.length && !s.audio.seeking && !s.audio.error;
+        !view.pendingSettings?.length && (allowSeeking || !s.audio.seeking) && !s.audio.error;
 
     // 원본 재생 객체를 준비한 뒤 논리적 시작 위치의 실제 구간을 미리 탐색한다.
     base.preloadCrossfade = async function(candidate) {
@@ -394,6 +394,16 @@
             return originalTick.call(this,ended);
         }
         let f = this.crossfade;
+        if (f?.seekRetained) {
+            // STEP 27-1: 같은 전환을 보존한 탐색 중에는 시작/취소 판정을 유예한다.
+            if (s.audio.seeking && !ended && !s.audio.paused && f.phase==='ready' &&
+                applicable(this,s,f,true) && f.fadeConfig===fadeConfig(this)) return;
+            delete f.seekRetained;
+            if (!s.audio.seeking && applicable(this,s,f) && f.phase==='ready' && f.fadeConfig===fadeConfig(this)) {
+                record(this,'seek-reuse','prepared-audio-retained');
+                s.idleFadeTickAt=performance.now();
+            }
+        }
         const tickAt=performance.now(), previousTick=s.idleFadeTickAt;
         s.idleFadeTickAt=tickAt;
         if (!s.audio.paused && f && previousTick!==undefined && tickAt-previousTick>400)
