@@ -587,13 +587,16 @@ class ChristmasPlayerPreview {
         setTimeout(()=>feedback.remove(),reduced?220:650);
     }
     renderPlaying(){
-        const label=this.playing?"일시정지":"재생";
-        putIcon($("play"),this.playing?"pause":"play");
-        $("play").setAttribute("aria-label",label);
+        const playing=this.playbackDisplayActive?.()??this.playing;
+        const label=playing?"일시정지":"재생";
+        const button=$("play"),glyph=playing?"pause":"play";
+        // 동일한 아이콘은 다시 생성하지 않고 실제 표시 상태가 바뀔 때만 교체한다.
+        if(button.dataset.playbackGlyph!==glyph){putIcon(button,glyph);button.dataset.playbackGlyph=glyph}
+        button.setAttribute("aria-label",label);
         $("cover").setAttribute("aria-label",label);
         // 다른 조작으로 상태가 바뀌면 이전 상태의 커버 효과를 제거한다.
         const feedback=$("cover").querySelector(".cover-feedback");
-        if(feedback&&feedback.dataset.playing!==String(this.playing))feedback.remove();
+        if(feedback&&feedback.dataset.playing!==String(playing))feedback.remove();
     }
     renderProgress(){const max=this.trackDuration(this.state().current,this.activeMode);$("progress").max=Math.max(max,1);$("progress").value=Math.min(this.position,max);$("elapsed").textContent=formatTime(Math.min(this.position,max));$("duration").textContent=formatTime(max);this.paintRange($("progress"))}
     renderCurrent(){const t=this.state().current;setSongTitle(t?.title||"재생할 곡이 없습니다",t?.song_id??null);$("songArtist").textContent=t?.artist||"";$("coverArtist").textContent=t?.artist||"Christmas";$("coverTitle").textContent=t?.title||"Player";$("cover").style.setProperty("--cover-color",t?.color||"#762f3c");$("coverTitle").style.fontSize=t?.title.length>22?"2.4cqw":"";this.renderProgress();this.renderPlaying()}
@@ -759,19 +762,26 @@ class ServerCoverLoader {
         // 동일한 곡의 이미지는 상태 조회와 관계없이 그대로 유지한다.
         if(previous?.path===path)return;
         if(previous){clearTimeout(previous.retryTimer);previous.controller?.abort()}
-        host.querySelector(":scope > .server-cover-image")?.remove();
-        const state={path,retries:0,retryTimer:null,controller:null};
+        // STEP 28: 메인 커버는 다음 이미지가 준비될 때까지 이전 이미지를 유지한다.
+        // 목록 썸네일과 크로스페이드 임시 레이어는 기존 정책을 유지한다.
+        const oldImage=host.querySelector(":scope > .server-cover-image");
+        const heldImage=host.id==='cover'&&path?oldImage:null;
+        if(!heldImage)oldImage?.remove();
+        const state={path,retries:0,retryTimer:null,controller:null,heldImage};
         this.states.set(host,state);
         if(path)this.load(host,state);
     }
     async load(host,state){
         if(this.states.get(host)!==state)return;
-        let objectUrl,loaded=false;
+        let objectUrl,loaded=false,noCover=false;
         const controller=new AbortController();state.controller=controller;
         const timer=setTimeout(()=>controller.abort(),20000);
         try{
             const response=await fetch(state.path,{signal:controller.signal,credentials:"same-origin",cache:"no-store"});
-            if(!response.ok || response.headers.get("content-type")?.split(";")[0].trim().toLowerCase()!=="image/jpeg")return;
+            if(!response.ok)return;
+            const contentType=response.headers.get("content-type")?.split(";")[0].trim().toLowerCase();
+            // 서버의 기본 SVG 응답은 실제 커버가 아직 없다는 의미다.
+            if(contentType!=="image/jpeg"){noCover=contentType==="image/svg+xml";return}
             const blob=await response.blob();
             if(this.states.get(host)!==state || !host.isConnected)return;
             objectUrl=URL.createObjectURL(blob);
@@ -779,21 +789,33 @@ class ServerCoverLoader {
             image.alt="";image.setAttribute("aria-hidden","true");image.draggable=false;
             Object.assign(image.style,{position:"absolute",inset:"0",width:"100%",height:"100%",objectFit:"cover",pointerEvents:"none",display:"block",borderRadius:"inherit"});
             await new Promise((resolve,reject)=>{image.onload=resolve;image.onerror=reject;image.src=objectUrl});
+            // 메인 커버만 디코딩 완료를 확인하고 같은 실행 흐름에서 교체한다.
+            if(host.id==='cover'&&typeof image.decode==='function')await image.decode();
             if(this.states.get(host)!==state || !host.isConnected)return;
-            host.append(image);loaded=true;
+            const previousImage=host.querySelector(":scope > .server-cover-image");
+            if(previousImage)previousImage.replaceWith(image);else host.append(image);
+            state.heldImage=null;loaded=true;
         }catch(error){
             // 기본 이미지는 아직 정상 커버를 확보하지 못한 곡에만 유지한다.
         }finally{
             clearTimeout(timer);if(objectUrl)URL.revokeObjectURL(objectUrl);
             if(this.states.get(host)!==state)return;
             state.controller=null;
+            // 기본 SVG 또는 한 번의 빠른 재시도까지 실패한 경우에는 이전 곡의 커버를 제거한다.
+            // 오래된 응답은 위의 상태 확인에서 제외되므로 새 커버를 제거할 수 없다.
+            if(!loaded&&state.heldImage&&(noCover||state.retries>=1)){
+                state.heldImage.remove();state.heldImage=null;
+            }
             // 음원 등록 이후 늦게 저장되는 커버만 제한적으로 재조회한다.
             // 정상 커버는 반복 조회하지 않으며 제거된 행의 재조회도 중단한다.
             const delays=[3000,6000,12000,24000,30000,30000];
             if(!loaded&&host.isConnected&&state.retries<delays.length){
+                // 이전 커버를 유지하는 첫 일시적 실패만 빠르게 재조회한다.
+                const delay=state.heldImage&&state.retries===0?350:delays[state.retries];
+                state.retries++;
                 state.retryTimer=setTimeout(()=>{
                     if(host.isConnected&&this.states.get(host)===state)this.load(host,state);
-                },delays[state.retries++]);
+                },delay);
             }
         }
     }
@@ -1755,14 +1777,14 @@ class ChristmasPlayerAudioBase extends ChristmasPlayerServerView {
     renderCurrent(){
         super.renderCurrent();
         const track=this.displayTrack();
-        $('cover').setAttribute('aria-label',this.playing?'일시정지':'재생');
+        $('cover').setAttribute('aria-label',this.playbackDisplayActive()?'일시정지':'재생');
         $('cover').title=track?track.title:'';
     }
     trackDuration(track,mode){return this.session&&this.session.identity===playbackIdentity(track)?Math.floor(this.session.total):super.trackDuration(track,mode)}
     renderVolume(){super.renderVolume();if(this.session)this.setAudioVolume(this.session.audio,this.crossfade?.outGain??1);if(this.crossfade?.prepared)this.setAudioVolume(this.crossfade.prepared.audio,this.crossfade.inGain??0);if(this.committingAudio)this.setAudioVolume(this.committingAudio.audio)}
     setAudioVolume(audio,gain=1){
         // STEP 25: 표시 볼륨 0~100%를 실제 미디어 볼륨 0~75%에 선형 매핑한다.
-        audio.volume=Math.max(0,Math.min(.75,this.volume/100*.70*gain));
+        audio.volume=Math.max(0,Math.min(.2,this.volume/100*.2*gain));
         audio.muted=this.muted||this.volume===0;
     }
     renderProgress(){
@@ -1838,6 +1860,27 @@ class ChristmasPlayerAudioBase extends ChristmasPlayerServerView {
         else if(this.crossfade&&this.fadeCandidate(state)?.key!==this.crossfade.key)this.cancelCrossfade();
         super.applyServerState(state);
     }
+    // STEP 26: 음원 객체의 교체와 화면의 재생 상태를 분리한다. 실제 재생 판단은 변경하지 않는다.
+    playbackDisplayActive(){
+        const s=this.session,f=this.crossfade,h=this.highlightJoin;
+        const active=p=>!!p&&!p.terminal&&!p.audio.paused&&!p.audio.ended&&!p.audio.error;
+        return active(s)||active(this.committingAudio)||
+            (f?.phase==='fading'&&(active(f.prepared)||(!!s&&!s.terminal&&!s.audio.error&&f.tailAt!=null)))||
+            (h?.phase==='fading'&&active(h.prepared))||
+            (!!s&&s.terminal==='ended'&&!!s.naturalDisplayPending)||
+            (!!this.playbackDisplayHold&&!s?.audio.error&&s?.terminal!=='error');
+    }
+    hasNaturalSuccessor(){
+        // 다음 곡의 실제 결정은 서버가 수행한다. 표시 유지가 가능한 경우만 예측한다.
+        const state=this.state(),mode=state.settings?.selected_mode;
+        const available=(state.members||[]).filter(t=>t.audio_available!==false);
+        const forward=state.navigation?.forward_song_id;
+        return (state.waiting||[]).some(t=>t.audio_available!==false)||
+            (!!forward&&available.some(t=>t.song_id===forward))||
+            (available.length>0&&(['A','B'].includes(mode)||
+                (mode==='C'&&(state.settings.repeat_mode==='all'||
+                    (state.settings.repeat_mode==='one'&&state.current?.playback_mode==='C'&&available.some(t=>t.song_id===state.current?.song_id))))));
+    }
     syncAudioUI(){this.playing=!!this.session&&!this.session.audio.paused&&!this.session.terminal;this.renderPlaying();this.renderProgress();this.renderQueue()}
     attachAudio(prepared,track){
         this.discardSession();const s=prepared;this.session=s;s.identity=playbackIdentity(track);this.activeMode=track.playback_mode;
@@ -1856,7 +1899,7 @@ class ChristmasPlayerAudioBase extends ChristmasPlayerServerView {
         try{
             await Promise.race([s.audio.play(),new Promise((_,reject)=>{timer=setTimeout(()=>reject(new Error('재생 시작 시간 초과')),15000)})]);
             if(this.session===s){this.syncAudioUI();if(feedback)this.showCoverFeedback()}
-        }catch(error){if(this.session===s){s.audio.pause();this.syncAudioUI();if(error.name==='NotAllowedError')this.error('브라우저가 자동 재생을 제한했습니다. 재생 버튼을 다시 눌러 주세요.');else this.error('음원 재생을 시작하지 못했습니다. 다시 시도해 주세요.')}}
+        }catch(error){if(this.session===s){this.playbackDisplayHold=false;s.audio.pause();this.syncAudioUI();if(error.name==='NotAllowedError')this.error('브라우저가 자동 재생을 제한했습니다. 재생 버튼을 다시 눌러 주세요.');else this.error('음원 재생을 시작하지 못했습니다. 다시 시도해 주세요.')}}
         finally{clearTimeout(timer);s.playPending=false}
     }
     async toggleAudio(feedback=false){
@@ -1884,13 +1927,18 @@ class ChristmasPlayerAudioBase extends ChristmasPlayerServerView {
             if(!natural)this.error('최신 서버 상태를 확인할 수 없거나 다른 요청을 처리 중입니다.');
             return false;
         }
+        // 이미 재생 중인 곡 인계에만 표시를 유지하고, 종료/실패 시 반드시 해제한다.
+        this.playbackDisplayHold=!!this.playbackDisplayActive();
+        if(this.session)this.session.naturalDisplayPending=false;
         this.audioTransition=true;this.queueWriteBusy=true;let success=false;
         try{await action();success=true;this.statusFailures=0;this.scheduleStatusRefresh()}
         catch(error){
+            this.playbackDisplayHold=false;
             if(error.committed||error.outcomeUnknown){this.queueUncertain=true;this.addUncertain=true;this.panelUncertain=true;this.discardSession();this.scheduleStatusRefresh(true)}
             if(!this.provider.stale&&this.provider.initialized)this.applyServerState(this.provider.state());
             this.error(error.message||'재생 제어에 실패했습니다.');
         }finally{
+            this.playbackDisplayHold=false;
             this.audioTransition=false;this.queueWriteBusy=false;this.syncAudioUI();this.addFormUpdate?.();
             if($('modal').open&&this.panel!=='add')this.renderPanel();
         }
@@ -1973,6 +2021,7 @@ class ChristmasPlayerAudioBase extends ChristmasPlayerServerView {
         if(!this.audioTransition)this.cancelCrossfade();
         const s=this.session,current=this.state().current;
         if(natural&&(!s||s.terminal!=='ended'))return false;
+        if(natural)s.naturalDisplayPending=this.hasNaturalSuccessor()&&this.canQueueWrite()&&!this.audioTransition;
         return this.transport(async()=>{
             let prepared=null;
             try{
@@ -2091,6 +2140,7 @@ class ChristmasPlayerAudioBase extends ChristmasPlayerServerView {
         clearInterval(guardTimer);p.audio.removeEventListener('timeupdate',guard);this.committingAudio=null;
         if(this.session!==p)releaseAudio(p.audio);
         if(!ok&&this.session===s){this.setAudioVolume(s.audio);this.syncAudioUI()}
+        else this.renderPlaying();
     }
     mediaTick(ended=false){
         const s=this.session;if(!s||s.terminal)return;
@@ -2101,7 +2151,10 @@ class ChristmasPlayerAudioBase extends ChristmasPlayerServerView {
                 else{
                     const f=this.crossfade;
                     if(f?.phase==='fading'&&!f.prepared.audio.paused&&!f.prepared.audio.error&&f.prepared.audio.currentTime<f.prepared.ranges[0].end&&this.fadeCandidate()?.key===f.key&&this.canQueueWrite()&&!this.audioTransition){this.commitCrossfade(s,f);return}
-                    this.cancelCrossfade();setPlaybackCheckpoint(this.state().current,0);s.terminal='ended';s.audio.pause();this.syncAudioUI();this.scheduleNaturalEnd(s);return;
+                    this.cancelCrossfade();setPlaybackCheckpoint(this.state().current,0);
+                    // 정상 자동 인계에서만 종료 이벤트와 전환 요청 사이의 표시 공백을 막는다.
+                    s.naturalDisplayPending=this.hasNaturalSuccessor()&&this.canQueueWrite()&&!this.audioTransition;
+                    s.terminal='ended';s.audio.pause();this.syncAudioUI();this.scheduleNaturalEnd(s);return;
                 }
             }
             this.crossfadeTick(s);this.renderProgress();this.savePlaybackCheckpoint();
@@ -2109,8 +2162,8 @@ class ChristmasPlayerAudioBase extends ChristmasPlayerServerView {
     }
     scheduleNaturalEnd(s){
         if(this.session!==s||s.terminal!=='ended')return;
-        if(this.provider.stale||this.queueUncertain||this.addUncertain||this.panelUncertain){this.error('재생이 끝났지만 서버 연결을 확인할 수 없습니다. 연결 복구 후 재생 버튼을 눌러 주세요.');return}
-        if(!this.canQueueWrite()||this.audioTransition){this.terminalTimer=setTimeout(()=>this.scheduleNaturalEnd(s),100);return}
+        if(this.provider.stale||this.queueUncertain||this.addUncertain||this.panelUncertain){s.naturalDisplayPending=false;this.renderPlaying();this.error('재생이 끝났지만 서버 연결을 확인할 수 없습니다. 연결 복구 후 재생 버튼을 눌러 주세요.');return}
+        if(!this.canQueueWrite()||this.audioTransition){s.naturalDisplayPending=false;this.renderPlaying();this.terminalTimer=setTimeout(()=>this.scheduleNaturalEnd(s),100);return}
         this.advanceAudio(true);
     }
     finishAudioError(s){
