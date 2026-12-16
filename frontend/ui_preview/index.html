@@ -3,6 +3,8 @@
 <head>
 <meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <meta name="theme-color" content="#10251f"><title>JJBY's X-Mas</title>
+<link rel="icon" href="favicon.ico?v=2" sizes="16x16 32x32 48x48">
+<link rel="icon" type="image/png" href="favicon.png?v=2" sizes="32x32">
 <link rel="stylesheet" href="css/style.css">
 <style>
     /* 초기 렌더링부터 최종 좌우 정렬을 적용하여 서명과 다른 요소가 이동하지 않도록 한다. */
@@ -50,6 +52,10 @@
         #mute.focus-ring-host{--focus-ring-shift-x:calc(-.4cqw + 4.5cqw / 48)}
         #mute.focus-ring-host:has(svg path[d*="M17 9l6 6"]){--focus-ring-shift-x:calc(-.4cqw + 4.5cqw / 24)}
     }
+
+    /* STEP 30-2-1: 헤더 로고는 배경 없는 투명 아이콘을 사용하고 크기를 1.25배 키운다. */
+    #screen .header h1{display:flex;align-items:center;gap:.40em}
+    #screen .header h1 .site-logo{display:block;width:1.35em;height:1.35em;object-fit:contain;flex:0 0 auto;transform:translateY(.01em)}
 </style>
 <script defer src="js/mock_provider.js"></script><script defer src="js/player.js"></script>
 <script defer src="js/audio_rank_search.js"></script>
@@ -58,7 +64,7 @@
 <body>
 <main class="screen" id="screen">
 <div id="snow" class="snow" aria-hidden="true"></div>
-<header class="header"><h1><span data-icon="snow"></span>JJBY's X-Mas</h1><time id="clock"><span id="clockDate">DEC 7  </span><span id="clockHour">21</span><span class="clock-colon" aria-hidden="true">:</span><span id="clockMinute">32</span></time><button class="icon-btn" id="settings" aria-label="설정" data-icon="settings"></button></header>
+<header class="header"><h1><img src="header_logo.png?v=4" class="site-logo" alt="" aria-hidden="true">JJBY's X-Mas</h1><time id="clock"><span id="clockDate">DEC 7  </span><span id="clockHour">21</span><span class="clock-colon" aria-hidden="true">:</span><span id="clockMinute">32</span></time><button class="icon-btn" id="settings" aria-label="설정" data-icon="settings"></button></header>
 <div class="main-layout">
 <section class="player" aria-label="현재 재생곡">
 <button type="button" class="cover" id="cover" aria-label="일시정지"><span class="cover-frame"><span data-icon="snow"></span><span id="coverArtist">TWICE</span><span id="coverTitle">Merry &amp; Happy</span><svg viewBox="0 0 100 80" class="tree" aria-hidden="true"><path d="M50 4 25 35H38L12 65H88L62 35H75Z" fill="#254e39" stroke="#d8bd87"/><path d="M45 65H55V78H45Z" fill="#c8b184"/><g fill="#e4cc96"><circle cx="50" cy="23" r="2.5"/><circle cx="30" cy="55" r="2.5"/><circle cx="68" cy="52" r="2.5"/></g></svg></span></button>

@@ -1788,7 +1788,7 @@ class ChristmasPlayerAudioBase extends ChristmasPlayerServerView {
     renderVolume(){super.renderVolume();if(this.session)this.setAudioVolume(this.session.audio,this.crossfade?.outGain??1);if(this.crossfade?.prepared)this.setAudioVolume(this.crossfade.prepared.audio,this.crossfade.inGain??0);if(this.committingAudio)this.setAudioVolume(this.committingAudio.audio)}
     setAudioVolume(audio,gain=1){
         // STEP 25: 표시 볼륨 0~100%를 실제 미디어 볼륨 0~75%에 선형 매핑한다.
-        audio.volume=Math.max(0,Math.min(.2,this.volume/100*.2*gain));
+        audio.volume=Math.max(0,Math.min(.5,this.volume/100*.5*gain));
         audio.muted=this.muted||this.volume===0;
     }
     // STEP 27-4: 곡 간 페이드의 분석 종료점부터 수신 음원의 논리 시간을 표시한다.
