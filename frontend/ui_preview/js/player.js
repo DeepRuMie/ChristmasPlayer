@@ -2426,6 +2426,15 @@ window.ChristmasPlayerHighlightDiagnostics=Object.freeze({
         a.href=url;a.download='highlight_diagnostics.json';a.click();setTimeout(()=>URL.revokeObjectURL(url),1000);
     }
 });
+// 개발 07-02-1: 곡 내 전환에서도 초기 시계 지연과 지속적인 재생 장애를 구분한다.
+const HIGHLIGHT_STARTUP_MS=650,HIGHLIGHT_STALL_MS=650;
+const HIGHLIGHT_SOFT_DRIFT=.25,HIGHLIGHT_HARD_DRIFT=.65,HIGHLIGHT_DRIFT_HOLD_MS=250;
+// 짧은 페이드에서도 최소 절반의 중첩 시간을 남긴다.
+const highlightStartLateLimit=plan=>Math.min(HIGHLIGHT_HARD_DRIFT,plan.length/2);
+// 실제 인계는 계획 범위 안에서만 허용한다. 짧은 페이드의 위치 허용 범위는 제한한다.
+const highlightHandoffMin=(plan,nextRange)=>Math.max(plan.inStart,nextRange.start-.25,
+    plan.inEnd-Math.max(.25,Math.min(HIGHLIGHT_HARD_DRIFT,plan.length/2)));
+
 class ChristmasPlayerAudioView extends ChristmasPlayerVisualView {
     attachAudio(prepared,track,options={}){
         prepared.highlightTrack=track;
@@ -2474,18 +2483,26 @@ class ChristmasPlayerAudioView extends ChristmasPlayerVisualView {
         if(this.highlightJoin!==f||f.phase!=='ready')return;
         f.phase='starting';recordHighlightJoin('start-request',f.session,f);
         try{
-            this.setAudioVolume(f.prepared.audio,0);await f.prepared.audio.play();
-            if(this.highlightJoin!==f){releaseAudio(f.prepared.audio);return}
+            const audio=f.prepared.audio,startTime=audio.currentTime;
+            this.setAudioVolume(audio,0);await audio.play();
+            if(this.highlightJoin!==f){releaseAudio(audio);return}
             const s=f.session;
-            if(this.session!==s||s.audio.paused||s.audio.seeking||s.audio.currentTime>f.plan.outStart+.20){this.cancelHighlightJoin(true,'start-state-or-late');return}
+            if(this.session!==s||s.audio.paused||s.audio.seeking||s.audio.currentTime>f.plan.outStart+highlightStartLateLimit(f.plan)){this.cancelHighlightJoin(true,'start-state-or-late');return}
+            f.startedAt=performance.now();f.incomingAdvanceAt=f.startedAt;
+            f.incomingProgressTime=audio.currentTime;f.incomingAdvanced=audio.currentTime>startTime+.02;
             f.phase='fading';recordHighlightJoin('fade-start',s,f);
         }catch(error){if(this.highlightJoin===f)this.cancelHighlightJoin(true,'play-error:'+String(error?.message||error).slice(0,180))}
     }
     finishHighlightJoin(f){
-        const s=f.session,p=f.prepared,track=this.state().current;
-        if(this.session!==s||playbackIdentity(track)!==s.identity||p.audio.paused||p.audio.error||p.audio.ended||p.audio.seeking||p.audio.readyState<2||p.audio.currentTime<f.plan.inEnd-.25||p.audio.currentTime>=s.ranges[s.index+1].end){this.cancelHighlightJoin(true,'handoff-invalid');return false}
-        // 허용 범위 안에서 이미 재생 중인 음원을 다시 탐색하지 않는다. 실제 위치로 그대로 인계한다.
-        // 인계 직전 오차는 진단에만 기록하고 분석 구간 및 기존 허용 오차는 변경하지 않는다.
+        const s=f.session,p=f.prepared,track=this.state().current,nextRange=s.ranges[s.index+1];
+        if(this.highlightJoin!==f||this.session!==s||s.index!==f.index||playbackIdentity(track)!==s.identity||
+            !nextRange||p.audio.paused||p.audio.error||p.audio.ended||p.audio.seeking||p.audio.readyState<2||
+            !Number.isFinite(p.audio.currentTime)||!f.incomingAdvanced||performance.now()-f.incomingAdvanceAt>=HIGHLIGHT_STALL_MS||
+            p.audio.currentTime<highlightHandoffMin(f.plan,nextRange)||p.audio.currentTime>=nextRange.end){
+            this.cancelHighlightJoin(true,'handoff-invalid');return false;
+        }
+        // 충분히 진행된 수신 음원은 재탐색하지 않고 실제 위치로 인계한다.
+        // 계획된 경계와 다음 구간의 범위를 지키면서 초기 위치 지연만 완화한다.
         recordHighlightJoin('handoff',s,f,'delta-ms:'+Math.round((p.audio.currentTime-f.plan.inEnd)*1000));
         // STEP 27-3-1: 기존 객체의 pause/load 전에 다음 구간을 정상 음량으로 확보한다.
         this.setAudioVolume(p.audio,1);this.setAudioVolume(s.audio,0);
@@ -2521,11 +2538,11 @@ class ChristmasPlayerAudioView extends ChristmasPlayerVisualView {
         }
         if(f.phase==='ready'){
             if(remaining>.035)return false;
-            if(now>plan.outStart+.12){this.cancelHighlightJoin(true,'fade-start-late');return false}
+            if(now>plan.outStart+Math.min(.25,highlightStartLateLimit(plan))){this.cancelHighlightJoin(true,'fade-start-late');return false}
             this.beginHighlightJoin(f);this.renderProgress();return true;
         }
         if(f.phase==='starting'){
-            if(now>plan.outStart+.20){this.cancelHighlightJoin(true,'play-start-late');return false}
+            if(now>plan.outStart+highlightStartLateLimit(plan)){this.cancelHighlightJoin(true,'play-start-late');return false}
             this.renderProgress();return true;
         }
         if(f.phase==='fading'){
@@ -2536,22 +2553,49 @@ class ChristmasPlayerAudioView extends ChristmasPlayerVisualView {
             if(audio.paused||audio.error||audio.seeking||audio.readyState<2||audio.ended){
                 this.cancelHighlightJoin(true,audio.error?'incoming-error':audio.ended?'incoming-ended':audio.paused?'incoming-paused':audio.seeking?'incoming-seeking':'incoming-buffering');return false;
             }
-            const drift=(audio.currentTime-plan.inStart)-(now-plan.outStart);
-            const delta=audio.currentTime-plan.inEnd;
-            // 종료 시점의 늦은 틱으로 상대 오차가 커져도, 다음 음원이 정상 경계에 도달했다면 폐기하지 않는다.
-            // 실제 경계 기준 ±250ms만 허용하며 버퍼링/탐색/오류 및 다음 구간 초과는 기존대로 차단한다.
-            const boundaryReady=Math.abs(delta)<=.25&&audio.currentTime<s.ranges[s.index+1].end;
+            const time=audio.currentTime,nextRange=s.ranges[s.index+1];
+            if(!Number.isFinite(time)||time>=nextRange.end){
+                this.cancelHighlightJoin(true,'incoming-range-or-time-invalid');return false;
+            }
+            const age=tickAt-f.startedAt;
+            if(time>f.incomingProgressTime+.02){
+                f.incomingProgressTime=time;f.incomingAdvanceAt=tickAt;f.incomingAdvanced=true;
+            }
+            if(age>=HIGHLIGHT_STARTUP_MS&&tickAt-f.incomingAdvanceAt>=HIGHLIGHT_STALL_MS){
+                this.cancelHighlightJoin(true,'incoming-stalled:'+Math.round(tickAt-f.incomingAdvanceAt)+'ms');return false;
+            }
+            const drift=(time-plan.inStart)-(now-plan.outStart),magnitude=Math.abs(drift);
+            const delta=time-plan.inEnd;
+            // 기존 250ms 실패 기준을 넘는 경우 진단만 남기며, 위치나 속도를 강제 변경하지 않는다.
+            if(magnitude>HIGHLIGHT_SOFT_DRIFT&&!f.incomingDriftLogged){
+                f.incomingDriftLogged=true;
+                recordHighlightJoin('incoming-drift-tolerated',s,f,'drift-ms:'+Math.round(drift*1000)+
+                    (age<HIGHLIGHT_STARTUP_MS?':startup':':monitoring'));
+            }
+            // 늦은 틱에서는 계획된 경계에 이미 도달한 정상 음원을 그대로 인계하는 기존 정책을 유지한다.
+            const boundaryReady=Math.abs(delta)<=.25;
             if(now>=plan.outEnd&&boundaryReady){
-                if(Math.abs(drift)>.25)recordHighlightJoin('handoff-recovered',s,f,'end-drift-ms:'+Math.round(drift*1000));
+                if(magnitude>HIGHLIGHT_SOFT_DRIFT)recordHighlightJoin('handoff-recovered',s,f,'end-drift-ms:'+Math.round(drift*1000));
                 return this.finishHighlightJoin(f);
             }
-            // 종료 150ms 이내에 다음 음원이 먼저 경계에 도달한 경우에만 조기 인계를 허용한다.
-            if(Math.abs(drift)>.25&&now>=plan.outEnd-.15&&boundaryReady&&delta>=0){
+            if(magnitude>HIGHLIGHT_SOFT_DRIFT&&now>=plan.outEnd-.15&&boundaryReady&&delta>=0){
                 recordHighlightJoin('handoff-recovered',s,f,'early-drift-ms:'+Math.round(drift*1000));
                 return this.finishHighlightJoin(f);
             }
-            if(Math.abs(drift)>.25){this.cancelHighlightJoin(true,'incoming-drift');return false}
-            if(now>=plan.outEnd)return this.finishHighlightJoin(f);
+            // 안정화 기간 이후 650ms 초과 오차가 250ms 이상 지속되는 경우에만 위치 오차로 취소한다.
+            if(age>=HIGHLIGHT_STARTUP_MS&&magnitude>HIGHLIGHT_HARD_DRIFT){
+                if(f.incomingDriftSince===undefined)f.incomingDriftSince=tickAt;
+                if(tickAt-f.incomingDriftSince>=HIGHLIGHT_DRIFT_HOLD_MS){
+                    this.cancelHighlightJoin(true,'incoming-drift-persistent:'+Math.round(drift*1000)+'ms');return false;
+                }
+            }else delete f.incomingDriftSince;
+            if(now>=plan.outEnd){
+                // 종료까지 기다린 경우라도 큰 오차 또는 불완전한 수신 음원을 강제로 인계하지 않는다.
+                if(magnitude>HIGHLIGHT_HARD_DRIFT){this.cancelHighlightJoin(true,'handoff-drift:'+Math.round(drift*1000)+'ms');return false}
+                if(delta<-.25&&time>=highlightHandoffMin(plan,nextRange))
+                    recordHighlightJoin('handoff-recovered',s,f,'end-delta-ms:'+Math.round(delta*1000));
+                return this.finishHighlightJoin(f);
+            }
             f.progress=Math.max(0,Math.min(1,(now-plan.outStart)/plan.length));
             const g=equalPowerGains(f.progress);
             this.setAudioVolume(s.audio,g.out);this.setAudioVolume(audio,g.in);

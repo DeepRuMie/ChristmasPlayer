@@ -12,6 +12,9 @@
     const PRELOAD_LEAD = 18;
     // 자동 길이는 준비 이후에 결정되므로 준비/정기 조회 보호에는 최대 길이를 사용한다.
     const AUTO_MAX = 7, AUTO_MIN = 2, AUTO_DRIFT_LIMIT = .12;
+    // 개발 07-02: 재생 직후의 시계 지연과 지속적인 재생 장애를 구분한다.
+    const INCOMING_STARTUP_MS = 650, INCOMING_STALL_MS = 650;
+    const INCOMING_SOFT_DRIFT = .30, INCOMING_HARD_DRIFT = .65, INCOMING_DRIFT_HOLD_MS = 250;
     const fadeWindow = view => view.auto ? AUTO_MAX : view.fadeDuration();
     const fadeConfig = view => view.auto ? 'auto' : `manual:${view.fadeDuration()}`;
     // STEP 12-8-3: 유휴 조회와 전환 준비/인계가 같은 API 잠금을 경쟁하지 않도록 한다.
@@ -215,6 +218,99 @@
         return firstValid;
     }
 
+    // 개발 08-01-1: 정상 중앙 정렬은 유지하며 강박(1)과 중강박(3)이 겹칠 때만 보정한다.
+    function correctHighlightAccent(track,outStart,originalIn,length,match,usable) {
+        // 이미 동일한 강박 또는 중강박을 중심에 정렬한 경우 기존 계획을 그대로 사용한다.
+        if(match&&(match.beat===1||match.beat===3))return null;
+        const st=track?.analysis?.structure,beats=st?.beats,positions=st?.beat_positions;
+        if(!Array.isArray(beats)||!Array.isArray(positions)||beats.length!==positions.length)return null;
+        if(!beats.every((t,i)=>Number.isFinite(t)&&t>=0&&(!i||t>beats[i-1])))return null;
+        const accents=beats.map((t,i)=>({t,beat:positions[i]})).filter(x=>x.beat===1||x.beat===3);
+        const half=length/2,center=outStart+half,radius=Math.min(.65,half);
+        const start=match?.incoming??originalIn;
+        const left=accents.filter(x=>Math.abs(x.t-center)<=radius+EPS);
+        const right=accents.filter(x=>Math.abs(x.t-(start+half))<=radius+EPS);
+        // 중앙 주변에서 실제로 거의 동시에 나타나는 1↔3만 문제로 판단한다.
+        const collision=left.some(x=>right.some(y=>x.beat!==y.beat&&
+            Math.abs((x.t-outStart)-(y.t-start))<=.10+EPS));
+        if(!collision)return null;
+        // 기존 0.5초 탐색으로 해결하지 못한 반 마디 충돌에서만 범위를 확장한다.
+        // 분석 경계, 같은 음원의 비중첩 조건 및 페이드 길이의 절반을 넘지 않는다.
+        const maxShift=Math.min(1.5,half);
+        const candidates=accents.filter(x=>x.t>=originalIn-maxShift-EPS&&
+            x.t<=originalIn+length+maxShift+EPS);
+        let best=null;
+        for(const x of left)for(const y of candidates){
+            if(x.beat!==y.beat)continue;
+            const incoming=y.t-(x.t-outStart),shift=Math.abs(incoming-originalIn);
+            if(shift>maxShift+EPS||!usable(incoming))continue;
+            const rank=x.beat===1?0:1;
+            const distance=Math.abs(x.t-center)+Math.abs(y.t-(originalIn+half))+shift;
+            if(!best||rank<best.rank||(rank===best.rank&&distance<best.distance-EPS))
+                best={outBeat:x.t,inBeat:y.t,beat:x.beat,incoming,rank,distance};
+        }
+        // 범위 안에서 해결할 수 없다면 원래 전환을 유지한다. 강제 건너뛰기나 음량 변경은 하지 않는다.
+        return {match:best,corrected:!!best};
+    }
+
+    // 개발 08-01-2: 실제 중첩되는 구간의 강박·중강박 충돌만 검사한다.
+    // 중앙점, 페이드 길이, 볼륨 곡선 및 곡 간 전환은 유지한다.
+    function correctHighlightAccentOverlap(track,outStart,originalIn,length,match,usable) {
+        const st=track?.analysis?.structure,beats=st?.beats,positions=st?.beat_positions;
+        if(!Array.isArray(beats)||!Array.isArray(positions)||beats.length!==positions.length)return null;
+        if(!beats.every((t,i)=>Number.isFinite(t)&&t>=0&&(!i||t>beats[i-1])))return null;
+        const grid=beats.map((t,i)=>({t,beat:positions[i]})).filter(x=>Number.isInteger(x.beat)&&x.beat>0);
+        const accent=x=>x.beat===1||x.beat===3;
+        const half=length/2,center=outStart+half,radius=Math.min(.65,half);
+        const left=grid.filter(x=>x.t>=outStart-EPS&&x.t<=outStart+length+EPS);
+        const maxShift=Math.min(1.5,half);
+        const right=grid.filter(x=>x.t>=originalIn-maxShift-.10-EPS&&
+            x.t<=originalIn+length+maxShift+.10+EPS);
+        // 강박 또는 중강박이 다른 순번과 거의 동시에 겹치는 경우만 충돌로 센다.
+        // 약박끼리의 차이는 개입하지 않으며 분석값의 100ms 허용 오차를 유지한다.
+        const inspect=incoming=>{
+            const result={matched:0,conflicts:0};
+            for(const x of left){
+                const time=incoming+(x.t-outStart);
+                let nearest=null,distance=.10+EPS;
+                for(const y of right){
+                    if(y.t<incoming-EPS||y.t>incoming+length+EPS)continue;
+                    const delta=Math.abs(y.t-time);
+                    if(delta<=distance){nearest=y;distance=delta;}
+                }
+                if(!nearest||(!accent(x)&&!accent(nearest)))continue;
+                if(x.beat===nearest.beat)result.matched++;
+                else result.conflicts++;
+            }
+            return result;
+        };
+        const start=match?.incoming??originalIn,before=inspect(start);
+        // 이미 강박·중강박이 충돌하지 않는 계획에는 개입하지 않는다.
+        if(!before.conflicts)return null;
+        // 기존 중앙 후보를 먼저 검토하고, 중앙 근처에 없을 때만 중첩 범위로 확장한다.
+        // 실제 1↔4, 3↔2와 같은 경우에도 동일 강박/중강박으로 정렬할 수 있다.
+        let best=null;
+        for(const x of left){
+            if(!accent(x))continue;
+            for(const y of right){
+                if(x.beat!==y.beat)continue;
+                const incoming=y.t-(x.t-outStart),shift=Math.abs(incoming-originalIn);
+                if(shift>maxShift+EPS||!usable(incoming))continue;
+                const after=inspect(incoming);
+                // 기존에 맞던 강박까지 훼손하거나 다른 강박 충돌을 남기는 후보는 선택하지 않는다.
+                if(after.conflicts!==0||after.matched<Math.max(1,before.matched))continue;
+                const band=Math.abs(x.t-center)<=radius+EPS?0:1;
+                const rank=x.beat===1?0:1;
+                const distance=Math.abs(x.t-center)+Math.abs(y.t-(originalIn+half))+shift;
+                if(!best||band<best.band||(band===best.band&&(rank<best.rank||
+                    (rank===best.rank&&distance<best.distance-EPS))))
+                    best={outBeat:x.t,inBeat:y.t,beat:x.beat,incoming,band,rank,distance,after};
+            }
+        }
+        // 같은 박으로 정렬 가능한 후보가 없다면 종전 계획을 그대로 사용한다.
+        return {match:best,corrected:!!best,before,after:best?.after??before};
+    }
+
     // STEP 12-8-2: 기존 두 마디/수동 상한/생략 구간 제약으로 결정된 길이를 유지한다.
     // 동일 음원 내부에서는 실제 두 구간의 경계 안팎을 절반씩 사용한다.
     function centeredHighlightPlan(track, a, b, duration, auto, manual) {
@@ -233,20 +329,29 @@
         // 동일 음원 내부의 중복 재생과 범위 초과를 방지한다.
         const usable=start=>start>=0&&start>=outEnd-EPS&&start+length<limit-.05;
         if(outStart<a.start-EPS||outEnd>duration||!usable(originalIn))return null;
-        const match=matchingPhase(track,track,a.end,b.start,outStart,outEnd,originalIn,originalIn+length,length,
-            candidate=>usable(candidate)&&candidate+length>=b.start-EPS);
+        const withinBounds=candidate=>usable(candidate)&&candidate+length>=b.start-EPS;
+        let match=matchingPhase(track,track,a.end,b.start,outStart,outEnd,originalIn,originalIn+length,length,withinBounds);
         // 기존 자동 계획도 없고 동일 박자도 확인할 수 없으면 기존 구간 이동으로 복귀한다.
         if(auto&&!legacy&&!match)return null;
+        // 기존 보정 결과를 먼저 확보한다. 추가 검사가 실패해도 기존 보정을 되돌리지 않는다.
+        const prior=correctHighlightAccent(track,outStart,originalIn,length,match,withinBounds);
+        if(prior?.corrected)match=prior.match;
+        const extra=correctHighlightAccentOverlap(track,outStart,originalIn,length,match,withinBounds);
+        if(extra?.corrected)match=extra.match;
+        const correction=extra?.corrected?extra:prior?.corrected?prior:extra??prior;
         const inStart=match?.incoming??originalIn;
         return {length,outStart,outEnd,inStart,inEnd:inStart+length,
             outBeat:match?.outBeat??null,inBeat:match?.inBeat??null,aligned:!!match,
-            offset:originalIn-inStart,beat:match?.beat??null,downbeats:match?.beat===1};
+            offset:originalIn-inStart,beat:match?.beat??null,downbeats:match?.beat===1,
+            ...(correction?{accentCorrection:correction.corrected?'corrected':'unresolved'}:{}),
+            ...(extra?{accentAlignment:{before:extra.before,after:extra.after,
+                status:extra.corrected?'corrected':'unresolved'}}:{})};
     }
 
     // 기존 하이라이트 준비·재생·미디어 인계·취소 처리는 건드리지 않는다.
     // 동일 구간의 계획 객체를 유지해야 진행 중인 페이드가 취소되지 않는다.
     ChristmasPlayerAudioView.prototype.highlightPlan = function(s) {
-        const key = JSON.stringify(['centered-v2',s.index,this.auto,this.fade,s.audio.duration]);
+        const key = JSON.stringify(['centered-v3-accent',s.index,this.auto,this.fade,s.audio.duration]);
         if (s.highlightPlanKey !== key) {
             s.highlightPlanKey = key;
             s.highlightPlan = centeredHighlightPlan(s.highlightTrack,s.ranges[s.index],
@@ -364,9 +469,41 @@
             if (!applicable(view,s,f)) { view.cancelCrossfade(); return; }
             f.started = true;
             f.startedAt = performance.now();
+            f.incomingProgressTime = audio.currentTime;
+            f.incomingAdvanceAt = f.startedAt;
             record(view,'incoming-started');
         } catch (error) { if (view.crossfade===f) cancel(view,'incoming-play-error:'+String(error?.name||'unknown')); }
         finally { f.starting = false; }
+    }
+
+    // 작은 초기 오차는 페이드 계획을 변경하지 않고 기록만 한다.
+    // 진행 중인 음원의 위치를 강제로 탐색하거나 재생 속도를 바꾸지 않는다.
+    function incomingFailure(view,f,e,now) {
+        if (!f.started) return null;
+        const audio=f.prepared.audio, age=now-f.startedAt;
+        // 기존의 탐색/버퍼 부족 차단 조건은 완화하지 않는다.
+        if (age>250 && (audio.seeking || audio.readyState<2))
+            return audio.seeking?'incoming-seeking':'incoming-buffering';
+        const time=audio.currentTime;
+        if (!Number.isFinite(time)) return 'incoming-time-invalid';
+        if (f.incomingAdvanceAt===undefined || time>f.incomingProgressTime+.02) {
+            f.incomingProgressTime=time; f.incomingAdvanceAt=now;
+        }
+        const drift=time-(f.plan.inStart+e), magnitude=Math.abs(drift);
+        if (age>=INCOMING_STARTUP_MS && now-f.incomingAdvanceAt>=INCOMING_STALL_MS)
+            return 'incoming-stalled:'+String(Math.round(now-f.incomingAdvanceAt))+'ms';
+        if (age>250 && magnitude>INCOMING_SOFT_DRIFT && !f.incomingDriftLogged) {
+            f.incomingDriftLogged=true;
+            record(view,'incoming-drift-tolerated',String(drift.toFixed(3))+'s:'+ (age<INCOMING_STARTUP_MS?'startup':'monitoring'));
+        }
+        // 0.65초 이상의 큰 오차만 안정화 이후 연속 관측 시 실패로 처리한다.
+        // 한 번의 지연이나 계단식 currentTime 갱신 때문에 객체를 폐기하지 않는다.
+        if (age>=INCOMING_STARTUP_MS && magnitude>INCOMING_HARD_DRIFT) {
+            if (f.incomingDriftSince===undefined) f.incomingDriftSince=now;
+            if (now-f.incomingDriftSince>=INCOMING_DRIFT_HOLD_MS)
+                return 'incoming-drift-persistent:'+String(drift.toFixed(3))+'s';
+        } else delete f.incomingDriftSince;
+        return null;
     }
 
     // 물리적 종료 이후 취소된 전환에서도 자연 종료를 누락하지 않는다.
@@ -440,11 +577,9 @@
         f.outGain=g.out; f.inGain=g.in;
         this.setAudioVolume(s.audio,g.out); this.setAudioVolume(p,g.in);
         if (e+EPS >= f.plan.delay && !f.started && !f.starting) void startIncoming(this,s,f);
-        // 시작 후 큰 드리프트/버퍼링은 기존 안전 경로로 복귀한다.
-        if (f.started && now-f.startedAt>250 && (p.seeking || p.readyState<2 ||
-            Math.abs(p.currentTime-(f.plan.inStart+e))>.30)) {
-            cancel(this,p.seeking?'incoming-seeking':p.readyState<2?'incoming-buffering':'incoming-drift:'+String((p.currentTime-(f.plan.inStart+e)).toFixed(3))+'s'); return fallbackTick(this,s,ended);
-        }
+        // 개발 07-02: 재생 초기의 작은 위치 오차로 준비된 음원을 폐기하지 않는다.
+        const failure=incomingFailure(this,f,e,now);
+        if (failure) { cancel(this,failure); return fallbackTick(this,s,ended); }
         if (e>=f.plan.length-EPS) {
             if (f.started && !p.seeking && p.readyState>=2 && this.canQueueWrite()) {
                 // 기존 DB 전환/커버 인계/중복 방지 절차를 그대로 사용한다.
