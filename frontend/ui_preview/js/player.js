@@ -545,6 +545,22 @@ class ChristmasPlayerPreview {
         $("progress").oninput=e=>{this.cycleEnded=false;this.position=+e.target.value;this.renderProgress()};
         $("mute").onclick=()=>{this.muted=!this.muted;this.renderVolume();saveVolumePreference(this.volume,this.muted)};
         $("volume").oninput=e=>{this.volume=+e.target.value;this.muted=false;this.renderVolume();saveVolumePreference(this.volume,this.muted)};
+        // 볼륨 조절 영역에서만 마우스 휠 한 단계당 표시 볼륨을 5%씩 변경한다.
+        const volumeInput=$("volume");
+        volumeInput.closest('.volume-controls')?.addEventListener('wheel',event=>{
+            if(event.defaultPrevented||event.ctrlKey||event.altKey||event.metaKey||event.shiftKey||
+                $('modal')?.open||this.gestureBusy||volumeInput.disabled)return;
+            if(!Number.isFinite(event.deltaY)||event.deltaY===0||Math.abs(event.deltaX)>Math.abs(event.deltaY))return;
+            // 볼륨 조절 중에는 기본 스크롤 및 슬라이더의 중복 변경을 방지한다.
+            event.preventDefault();
+            const value=Number(volumeInput.value),min=Number(volumeInput.min),max=Number(volumeInput.max);
+            if(![value,min,max].every(Number.isFinite))return;
+            const next=Math.max(min,Math.min(max,value+(event.deltaY<0?5:-5)));
+            if(next===value)return;
+            // 기존 슬라이더 입력 경로를 재사용하여 음소거 해제 및 기기별 저장 정책을 유지한다.
+            volumeInput.value=String(next);
+            volumeInput.dispatchEvent(new Event('input',{bubbles:true}));
+        },{passive:false});
         document.querySelectorAll("[data-mode]").forEach(b=>b.onclick=()=>{this.mode=b.dataset.mode;if(this.mode!=="C"||this.repeat===1)this.provider.refillMissing(this.mode);this.renderMode();this.renderQueue()});
         $("auto").onclick=()=>{this.auto=!this.auto;this.renderMode()};$("fade").oninput=e=>{this.fade=+e.target.value;$("fadeValue").textContent=this.fade.toFixed(1)+"초";this.paintRange(e.target)};
         $("repeat").onclick=()=>{this.repeat=(this.repeat+1)%3;if(this.repeat===1)this.provider.refillMissing(this.mode);this.renderMode();this.renderQueue()};
