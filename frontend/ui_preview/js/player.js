@@ -338,21 +338,81 @@ function bindPlayerKeyboardShortcuts(view){
             return;
         }
         const seek=key==='ArrowLeft'||key==='ArrowRight';
-        const input=$(seek?'progress':'volume');
-        if(!input||input.disabled)return;
-        const value=Number(input.value),min=Number(input.min),max=Number(input.max);
-        if(![value,min,max].every(Number.isFinite))return;
-        const next=Math.max(min,Math.min(max,value+(key==='ArrowLeft'||key==='ArrowDown'?-5:5)));
-        if(next===value)return;
-        // 표시 타임라인/볼륨의 기존 입력 경로로 전달하여 재생 및 저장 정책을 유지한다.
-        input.value=String(next);
-        input.dispatchEvent(new Event('input',{bubbles:true}));
-        // 기존 입력 함수가 실제로 반영한 값만 표시한다. 거부된 탐색이나 경계에서는 표시하지 않는다.
-        const applied=Number(input.value),delta=applied-value;
-        if(Number.isFinite(applied)&&Math.abs(applied-next)<=.11&&Math.abs(delta)>=.05){
-            showCoverKeyFeedback(seek?'seek':'volume',delta,applied);
+        stepPlayerRange(seek?'seek':'volume',key==='ArrowLeft'||key==='ArrowDown'?-5:5);
+    });
+}
+
+// 방향키와 커버 더블탭이 동일한 탐색 및 피드백 경로를 사용한다.
+function stepPlayerRange(kind,step){
+    const input=$(kind==='seek'?'progress':'volume');
+    if(!input||input.disabled)return;
+    const value=Number(input.value),min=Number(input.min),max=Number(input.max);
+    if(![value,min,max].every(Number.isFinite))return;
+    const next=Math.max(min,Math.min(max,value+step));
+    if(next===value)return;
+    // 표시 타임라인/볼륨의 기존 입력 경로로 전달하여 재생 및 저장 정책을 유지한다.
+    input.value=String(next);
+    input.dispatchEvent(new Event('input',{bubbles:true}));
+    // 기존 입력 함수가 실제로 반영한 값만 표시한다. 거부된 탐색이나 경계에서는 표시하지 않는다.
+    const applied=Number(input.value),delta=applied-value;
+    if(Number.isFinite(applied)&&Math.abs(applied-next)<=.11&&Math.abs(delta)>=.05){
+        showCoverKeyFeedback(kind,delta,applied);
+    }
+}
+
+// 터치로 커버 좌우를 두 번 누르면 5초 탐색한다. 마우스와 키보드는 기존 클릭을 유지한다.
+function bindCoverTouchSeek(view){
+    const cover=$('cover');if(!cover)return;
+    const doubleTapMs=300;
+    let pending=null,recentTouch=null;
+    const cancelPending=()=>{
+        if(pending){clearTimeout(pending.timer);pending=null;}
+    };
+    const reset=()=>{cancelPending();recentTouch=null;};
+    // 커버에 한해 더블탭 확대를 막고 스크롤과 두 손가락 확대는 허용한다.
+    cover.style.touchAction='manipulation';
+    cover.addEventListener('pointerdown',event=>{
+        recentTouch=null;
+        if(event.pointerType!=='touch'||!event.isPrimary)cancelPending();
+    });
+    cover.addEventListener('pointerup',event=>{
+        if(event.pointerType==='touch'&&event.isPrimary){
+            recentTouch={at:performance.now(),x:event.clientX,y:event.clientY};
         }
     });
+    cover.addEventListener('pointercancel',reset);
+    // 다른 컨트롤 조작이나 페이지 이탈 시 대기 중인 단일 탭을 취소한다.
+    document.addEventListener('pointerdown',event=>{if(!cover.contains(event.target))reset();},true);
+    document.addEventListener('visibilitychange',()=>{if(document.hidden)reset();});
+    window.addEventListener('pagehide',reset);
+    cover.addEventListener('click',event=>{
+        const now=performance.now();
+        // 클릭에 터치 종류가 노출되지 않는 브라우저에서는 직전 손가락 뗌의 좌표와 시간을 사용한다.
+        const matchingTouch=event.detail>0&&recentTouch&&now-recentTouch.at<=750&&
+            Math.hypot(event.clientX-recentTouch.x,event.clientY-recentTouch.y)<=32;
+        const fromTouch=event.pointerType==='touch'||event.sourceCapabilities?.firesTouchEvents||matchingTouch;
+        recentTouch=null;
+        if(!fromTouch){cancelPending();return;}
+        if(event.defaultPrevented){cancelPending();return;}
+        // 터치 클릭만 가로채 실제 재생 토글이 두 번 실행되지 않도록 한다.
+        event.preventDefault();event.stopImmediatePropagation();
+        if(view.gestureBusy||$('modal')?.open||document.hidden){cancelPending();return;}
+        const bounds=cover.getBoundingClientRect();
+        const side=event.clientX<bounds.left+bounds.width/2?-1:1;
+        if(pending&&now-pending.at<=doubleTapMs&&pending.side===side){
+            cancelPending();
+            stepPlayerRange('seek',side*5);
+            return;
+        }
+        // 반대쪽 탭은 탐색으로 간주하지 않고 마지막 탭만 단일 탭 후보로 유지한다.
+        cancelPending();
+        const tap={at:now,side,timer:null};pending=tap;
+        tap.timer=setTimeout(()=>{
+            if(pending!==tap)return;
+            pending=null;
+            if(!view.gestureBusy&&!$('modal')?.open&&!document.hidden)cover.click();
+        },doubleTapMs);
+    },true);
 }
 
 // STEP 24-1: 단축키 결과를 커버 위에 표시하되 재생 및 포인터 입력에는 관여하지 않는다.
@@ -467,6 +527,7 @@ class ChristmasPlayerPreview {
         this.bind(); this.snow(); this.clock(); this.renderCurrent(); this.renderQueue(); this.renderMode(); this.renderVolume();
         bindPlayerFullscreen(message=>this.error(message));
         bindPlayerKeyboardShortcuts(this);
+        bindCoverTouchSeek(this);
         this.paintRange($("fade"));
         setInterval(()=>this.clock(),1000);
         // 실제 소리는 재생하지 않고 경과시간 표시만 흉내 낸다.
@@ -793,7 +854,8 @@ class ServerCoverLoader {
         const controller=new AbortController();state.controller=controller;
         const timer=setTimeout(()=>controller.abort(),20000);
         try{
-            const response=await fetch(state.path,{signal:controller.signal,credentials:"same-origin",cache:"no-store"});
+            const response=await fetch(state.path,{signal:controller.signal,credentials:"same-origin",cache:"no-store",
+                priority:host.id==='cover'?'auto':'low'});
             if(!response.ok)return;
             const contentType=response.headers.get("content-type")?.split(";")[0].trim().toLowerCase();
             // 서버의 기본 SVG 응답은 실제 커버가 아직 없다는 의미다.
@@ -884,6 +946,8 @@ class ChristmasPlayerServerView extends ChristmasPlayerPreview {
             this.activeMode=state.current?.playback_mode || this.mode;
             this.repeat=["none","all","one"].indexOf(state.settings.repeat_mode);
             this.shuffled=state.settings.shuffle_enabled;
+            // 개발 08-02: 목록 썸네일보다 먼저 현재곡 또는 첫 선택곡의 음원 준비를 시작한다.
+            this.preloadInitialAudio?.(state);
             this.renderCurrent();this.renderQueue();this.renderMode();
             this.connectionLabel("연결됨",state.current?"서버 현재곡 조회 · 음원 미연동":state.waiting.length?"선택곡 미리보기 · 음원 미연동":"대기곡 없음 · 음원 미연동");
             if(state.unavailable_song_ids.length)this.error(`누락 음원 ${state.unavailable_song_ids.length}곡이 있습니다.`);
@@ -1776,9 +1840,9 @@ class ChristmasPlayerAudioBase extends ChristmasPlayerServerView {
     constructor(provider){
         super(provider);
         this.audioEngineEnabled=true;this.session=null;this.audioTransition=false;this.terminalTimer=null;
-        this.lastCheckpointAt=0;this.crossfade=null;this.fadeFailedKey=null;
+        this.lastCheckpointAt=0;this.crossfade=null;this.fadeFailedKey=null;this.initialAudio=null;
         // 앱 전환 또는 페이지 종료 시 위치만 저장한다. 서버 세션을 종료하지 않는다.
-        window.addEventListener('pagehide',()=>{this.cancelCrossfade();this.savePlaybackCheckpoint(true)});
+        window.addEventListener('pagehide',()=>{this.cancelInitialAudio();this.cancelCrossfade();this.savePlaybackCheckpoint(true)});
         document.addEventListener('visibilitychange',()=>{if(document.hidden)this.savePlaybackCheckpoint(true)});
         // 시간 표시와 구간 전환은 실제 재생 위치만 사용한다. 가상의 경과시간은 만들지 않는다.
         setInterval(()=>this.mediaTick(),50);
@@ -1901,7 +1965,62 @@ class ChristmasPlayerAudioBase extends ChristmasPlayerServerView {
         }
         return false;
     }
-    async prepareAudio(track,mode,{signal=null}={}){
+    // 개발 08-02: 재생 객체와 별개로 최초 한 곡만 준비한다. 자동 재생 또는 서버 변경을 수행하지 않는다.
+    initialAudioKey(track,mode,position){
+        return JSON.stringify([track?.song_id,mode,position,track?.audio?.filename,track?.audio?.duration,
+            track?.analysis?.analyzed_at,track?.playback_modes?.[mode]??null]);
+    }
+    initialAudioTarget(state){
+        if(state.current)return {track:state.current,mode:state.current.playback_mode,position:readPlaybackCheckpoint(state.current)};
+        if(state.cycle?.status==='ended')return null;
+        const track=this.displayTrack();
+        return track?{track,mode:state.settings.selected_mode,position:0}:null;
+    }
+    preloadInitialAudio(state){
+        if(this.initialAudio||this.session||this.audioTransition||document.hidden)return;
+        const target=this.initialAudioTarget(state);
+        if(!target?.track?.song_id||target.track.audio_available===false)return;
+        const {track,mode,position}=target;
+        const entry={key:this.initialAudioKey(track,mode,position),controller:new AbortController(),prepared:null,cancelled:false};
+        this.initialAudio=entry;
+        entry.promise=this.prepareStartupPosition(track,mode,position,entry.controller.signal).then(prepared=>{
+            if(entry.cancelled){releaseAudio(prepared.audio);return null;}
+            entry.prepared=prepared;return prepared;
+        },()=>{if(this.initialAudio===entry)this.initialAudio=null;return null;});
+    }
+    cancelInitialAudio(){
+        const entry=this.initialAudio;if(!entry)return;
+        this.initialAudio=null;entry.cancelled=true;entry.controller.abort();
+        if(entry.prepared){releaseAudio(entry.prepared.audio);entry.prepared=null;}
+    }
+    pruneInitialAudio(state){
+        if(!this.initialAudio)return;
+        const target=this.initialAudioTarget(state);
+        if(!target||target.track.audio_available===false||this.initialAudio.key!==this.initialAudioKey(target.track,target.mode,target.position))this.cancelInitialAudio();
+    }
+    async prepareStartupPosition(track,mode,position,signal=null){
+        let prepared=null;
+        try{
+            prepared=await this.prepareAudio(track,mode,{signal,initial:true});
+            if(position>0){positionMedia(prepared,position);await waitForMedia(prepared.audio,()=>!prepared.audio.seeking&&prepared.audio.readyState>=2,['seeked','loadeddata','canplay'],15000,signal);}
+            if(signal?.aborted)throw new Error('음원 준비 취소');
+            return prepared;
+        }catch(error){if(prepared)releaseAudio(prepared.audio);throw error;}
+    }
+    async acquireInitialAudio(track,mode,position=0){
+        if(!track||track.audio_available===false||!track.song_id){this.cancelInitialAudio();throw new Error('재생 가능한 음원이 없습니다.');}
+        const entry=this.initialAudio;
+        if(entry&&entry.key===this.initialAudioKey(track,mode,position)){
+            // 단 한 번만 소유권을 이전한다. 이후 상태 갱신에서 재생 객체를 해제하지 않는다.
+            this.initialAudio=null;
+            const prepared=await entry.promise;
+            if(prepared&&prepared.audio.paused&&!prepared.audio.ended&&!prepared.audio.error&&!prepared.audio.seeking&&prepared.audio.readyState>=2)return prepared;
+            if(prepared)releaseAudio(prepared.audio);
+        }else this.cancelInitialAudio();
+        return this.prepareStartupPosition(track,mode,position);
+    }
+    async prepareAudio(track,mode,{signal=null,initial=false}={}){
+        if(!initial)this.cancelInitialAudio();
         if(!track||track.audio_available===false||!track.song_id)throw new Error('재생 가능한 음원이 없습니다.');
         const audio=new Audio();audio.preload='auto';audio.setAttribute('playsinline','');this.setAudioVolume(audio);
         try{
@@ -1932,13 +2051,21 @@ class ChristmasPlayerAudioBase extends ChristmasPlayerServerView {
         return this.transport(async()=>{
             const expected=playbackIdentity(track);let prepared=null;
             try{
-                const current=await this.refreshDetachedCurrent(expected);
-                // 재분석 후에도 서버가 고정한 기존 분석 구간과 실제 재생 모드를 사용한다.
-                prepared=await this.prepareAudio(current,current.playback_mode);
-                const position=reset?0:readPlaybackCheckpoint(current);
-                if(position>0){positionMedia(prepared,position);await waitForMedia(prepared.audio,()=>!prepared.audio.seeking&&prepared.audio.readyState>=2,['seeked','loadeddata','canplay'])}
-                const latest=await this.refreshDetachedCurrent(expected);
-                if(checkpointSignature(latest)!==checkpointSignature(current))throw new Error('현재곡의 재생 구간이 변경되었습니다. 다시 선택해 주세요.');
+                // 이미 조회된 현재곡을 먼저 준비하고 실제 인계 직전에 서버 identity와 분석 구간을 확인한다.
+                // 서버에서 분석 구간이 바뀌었으면 이전 음원을 폐기하고 최신 구간을 다시 검증한다.
+                let current=track;
+                let position=reset?0:readPlaybackCheckpoint(current);
+                prepared=await this.acquireInitialAudio(current,current.playback_mode,position);
+                let latest=await this.refreshDetachedCurrent(expected);
+                if(checkpointSignature(latest)!==checkpointSignature(current)||
+                    this.initialAudioKey(latest,latest.playback_mode,position)!==this.initialAudioKey(current,current.playback_mode,position)){
+                    releaseAudio(prepared.audio);prepared=null;current=latest;position=reset?0:readPlaybackCheckpoint(current);
+                    prepared=await this.acquireInitialAudio(current,current.playback_mode,position);
+                    latest=await this.refreshDetachedCurrent(expected);
+                    if(checkpointSignature(latest)!==checkpointSignature(current)||
+                        this.initialAudioKey(latest,latest.playback_mode,position)!==this.initialAudioKey(current,current.playback_mode,position))throw new Error('현재곡의 재생 구간이 변경되었습니다. 다시 선택해 주세요.');
+                }
+                if(latest.audio_available===false)throw new Error('재생 가능한 음원이 없습니다.');
                 this.attachAudio(prepared,latest);prepared=null;this.savePlaybackCheckpoint(true);
                 if(play)await this.playSession(feedback);
             }finally{if(prepared&&prepared!==this.session)releaseAudio(prepared.audio)}
@@ -1951,6 +2078,7 @@ class ChristmasPlayerAudioBase extends ChristmasPlayerServerView {
     }
     applyServerState(state){
         // 다른 세션에서 현재곡이 변경되면 로컬의 이전 음원을 즉시 중지한다.
+        this.pruneInitialAudio(state);
         if(this.session&&this.session.identity!==playbackIdentity(state.current))this.discardSession();
         else if(this.crossfade&&this.fadeCandidate(state)?.key!==this.crossfade.key)this.cancelCrossfade();
         super.applyServerState(state);
@@ -2055,7 +2183,8 @@ class ChristmasPlayerAudioBase extends ChristmasPlayerServerView {
                 // 기존 오디오 객체가 없는 경우에도 최신 상태와 identity를 확인하고 정상 선택 API를 사용한다.
                 if(this.state().current&&!this.session)await this.refreshDetachedCurrent(playbackIdentity(this.state().current));
                 const state=this.state();const mode=state.settings.selected_mode;
-                if(track)prepared=await this.prepareAudio(track,mode);
+                if(track)prepared=await this.acquireInitialAudio(track,mode);
+                else this.cancelInitialAudio();
                 if(!this.provider.managed)this.applyServerState((await this.provider.settings({},this.provider.context(false))).state);
                 const latest=this.state();const target=track&&this.queueRows(latest).find(t=>t.song_id===track.song_id&&t.audio_available!==false);
                 if(track&&!target)throw new Error('선택한 곡이 대기열에서 변경되었습니다. 다시 선택해 주세요.');

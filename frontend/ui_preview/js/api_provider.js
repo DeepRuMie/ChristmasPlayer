@@ -15,7 +15,10 @@ export class MusicApiError extends Error {
     }
 }
 
-const clone = value => JSON.parse(JSON.stringify(value));
+// 개발 08-02: 같은 곡의 분석 배열을 이력/목록마다 JSON으로 재직렬화하지 않는다.
+// 호출자와 내부 상태는 여전히 독립된 복제본이며 구형 브라우저는 기존 방식을 사용한다.
+const clone = value => typeof globalThis.structuredClone === 'function' ?
+    globalThis.structuredClone(value) : JSON.parse(JSON.stringify(value));
 const REPEAT = ["none", "all", "one"];
 const MODES = ["A", "B", "C"];
 const identity = row => ({ playback_id: row?.playback_id ?? null, created_at: row?.created_at ?? null });
@@ -40,6 +43,7 @@ export class ApiMusicProvider {
         this._stale = true;
         this._generation = 0;
         this._listeners = new Set();
+        this._overviewSupported = true;
     }
 
     get busy() { return this._busy; }
@@ -102,14 +106,26 @@ export class ApiMusicProvider {
             "재생 설정 응답이 최종 API 규격과 일치하지 않습니다.", "RESPONSE");
     }
 
-    // snapshot과 보관곡은 각각 조회한다. 응답이 모두 정상일 때만 캐시를 교체한다.
-    async _refresh(initialSync = false) {
+    // 개발 08-02: 핵심 스냅샷과 보관곡을 한 응답으로 받는다. 구형 서버와의 호환도 유지한다.
+    async _readOverview() {
+        if (this._overviewSupported) {
+            try { return await this._request("GET", "/api/playback/overview"); }
+            catch (error) {
+                if (![404, 405].includes(error.status)) throw error;
+                this._overviewSupported = false;
+            }
+        }
+        const snapshot = await this._request("GET", "/api/playback/snapshot");
+        return { snapshot, legacy: true };
+    }
+    // 두 응답의 유효성을 확인한 뒤에만 캐시를 교체한다.
+    async _refresh(initialSync = false, overview = null) {
         try {
-            let snapshot = await this._request("GET", "/api/playback/snapshot");
+            let { snapshot, available, legacy } = overview ?? await this._readOverview();
             // 파일 가용성 변경은 서버의 명시적인 동기화 계약을 따른다. 한 번만 동기화한다.
             if (snapshot?.schema_version === 1 && (snapshot.queue?.sync_required === true || (initialSync && snapshot.queue?.managed === true && typeof snapshot.queue.sync_required === "boolean"))) {
                 await this._request("POST", "/api/playback/sync", {});
-                snapshot = await this._request("GET", "/api/playback/snapshot");
+                ({ snapshot, available, legacy } = await this._readOverview());
             }
             const q = snapshot?.queue;
             requireValue(snapshot?.schema_version === 1 && Array.isArray(snapshot.playlist?.items) &&
@@ -123,7 +139,7 @@ export class ApiMusicProvider {
             const control = q.managed === true ? q : await this._request("GET", "/api/playback/settings");
             this._validateControl(control);
             requireValue(q.managed === true || !control.managed, "조회 중 관리 상태가 변경되었습니다. 다시 조회해 주세요.", "STALE");
-            const available = await this._request("GET", "/api/playlist/available");
+            if (legacy) available = await this._request("GET", "/api/playlist/available");
             requireValue(Array.isArray(available?.songs) && available.songs.every(row => validId(row?.id)), "보관곡 응답 형식이 올바르지 않습니다.", "RESPONSE");
             const signature = (queue, c) => JSON.stringify([c?.state_revision, queue?.playlist_id, identity(queue?.current),
                 queue?.waiting?.map(row => [row.playback_id, row.created_at, row.position, row.playback_mode, row.is_locked])]);
@@ -154,6 +170,19 @@ export class ApiMusicProvider {
         return this._exclusive(async () => {
             let control;
             try {
+                if (selectedMode !== undefined) requireValue(MODES.includes(selectedMode), "재생 모드가 올바르지 않습니다.");
+                if (activate && this._overviewSupported) {
+                    let initial;
+                    try { initial = await this._request("POST", "/api/playback/bootstrap", {}); }
+                    catch (error) {
+                        if (![404, 405].includes(error.status)) throw error;
+                        this._overviewSupported = false;
+                    }
+                    if (initial !== undefined) {
+                        requireValue(typeof initial?.managed === 'boolean', "초기 조회 응답 형식이 올바르지 않습니다.", "RESPONSE");
+                        if (initial.managed) return await this._refresh(false, initial);
+                    }
+                }
                 control = await this._request("GET", "/api/playback/settings");
                 this._validateControl(control);
             } catch (error) {
@@ -161,7 +190,6 @@ export class ApiMusicProvider {
                 this._invalidate("stale");
                 throw error;
             }
-            if (selectedMode !== undefined) requireValue(MODES.includes(selectedMode), "재생 모드가 올바르지 않습니다.");
             if (!control.managed && activate) {
                 const body = { expected_revision: 0 };
                 if (selectedMode !== undefined) body.selected_mode = selectedMode;

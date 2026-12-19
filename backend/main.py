@@ -1254,32 +1254,39 @@ async def get_default_playlist(response: Response):
     return {"playlist": playlist_with_covers(playlist), "pending_requests": pending}
 
 
+# 개발 08-02: 결합 조회 시 동일한 곡 목록과 신청 목록을 재사용한다.
+# 호출자는 data_lock을 획득한 상태여야 한다.
+def available_playlist_songs_locked(playlist_id, *, raw_songs=None, playlist=None, pending=None):
+    available = playlist_manager.get_available_songs(playlist_id, db_path=DB_PATH)
+    songs = {song['id']: song for song in (raw_songs if raw_songs is not None else load_songs()['songs'])}
+    if playlist is None:
+        playlist = playlist_manager.get_playlist(playlist_id, db_path=DB_PATH)
+    occupied = {source_key(songs[sid]['source_url']) for sid in playlist['song_ids']}
+    occupied.discard(None)
+    # 처리 중인 자동 신청과 보관 음원이 동시에 추가되지 않도록 목록에서도 제외함
+    occupied.update(source_key(row['source_url']) for row in (pending if pending is not None else pending_auto_requests()) if row['processing_state'] != 'failed')
+    result = []
+    unavailable = []
+    for item in available['songs']:
+        key = source_key(item['source_url'])
+        if not playable(songs[item['id']]):
+            unavailable.append({**song_with_cover(item), 'audio_available': False})
+            continue
+        if key in occupied:
+            continue
+        result.append(song_with_cover(item))
+        if key is not None:
+            occupied.add(key)
+    return {"version": 1, "total": len(result), "songs": result, "unavailable_songs": unavailable}
+
+
 @app.get('/api/playlist/available')
 async def get_available_playlist_songs(response: Response):
     with data_lock:
         reconcile_missing_audio_locked()
-        playlist_id = default_playlist_id()
-        available = playlist_manager.get_available_songs(playlist_id, db_path=DB_PATH)
-        songs = {song['id']: song for song in load_songs()['songs']}
-        playlist = playlist_manager.get_playlist(playlist_id, db_path=DB_PATH)
-        occupied = {source_key(songs[sid]['source_url']) for sid in playlist['song_ids']}
-        occupied.discard(None)
-        # 처리 중인 자동 신청과 보관 음원이 동시에 추가되지 않도록 목록에서도 제외함
-        occupied.update(source_key(row['source_url']) for row in pending_auto_requests() if row['processing_state'] != 'failed')
-        result = []
-        unavailable = []
-        for item in available['songs']:
-            key = source_key(item['source_url'])
-            if not playable(songs[item['id']]):
-                unavailable.append({**song_with_cover(item), 'audio_available': False})
-                continue
-            if key in occupied:
-                continue
-            result.append(song_with_cover(item))
-            if key is not None:
-                occupied.add(key)
+        result = available_playlist_songs_locked(default_playlist_id())
     response.headers['Cache-Control'] = 'no-store'
-    return {"version": 1, "total": len(result), "songs": result, "unavailable_songs": unavailable}
+    return result
 
 
 @app.post('/api/playlist/restore-all')
@@ -1696,30 +1703,66 @@ async def get_playback_history(response: Response):
     return {'playlist_id': playlist_id, 'total': len(history), 'history': history}
 
 
-@app.get('/api/playback/snapshot')
-async def get_playback_snapshot(response: Response):
-    # 독립 재생용 데이터의 기반 규격. 이 응답 자체가 오프라인 음원 배포를 의미하지는 않음
-    with data_lock:
-        reconcile_missing_audio_locked()
-        playlist_id = default_playlist_id()
-        state = playback_response(playback_manager.get_queue(playlist_id, db_path=DB_PATH), response)
-        songs = [{**song_with_cover(song), 'audio_url': f"/api/songs/{song['id']}/audio",
-                  'audio_available': playable(song)} for song in load_songs()['songs']]
-        playlist = playlist_with_covers(playlist_manager.get_playlist(playlist_id, db_path=DB_PATH))
-        history = playback_manager.get_history(playlist_id, db_path=DB_PATH)
-        pending = pending_auto_requests()
-        current_song = next((song for song in songs if state['current'] and song['id'] == state['current']['song_id']), None)
-        if current_song:
-            with database_manager.transaction(DB_PATH, immediate=False) as db:
-                pin = current_analysis_pin(db, playlist_id, state['current'])
-            if pin:
-                current_song = {**{k: v for k, v in current_song.items() if k not in ('analysis', 'highlight', 'playback_modes', 'playback_durations')}, **pin['fields']}
+# 개발 08-02: 원래 스냅샷 규격과 현재곡 분석 고정 정책을 그대로 유지한다.
+# 호출자는 data_lock을 획득한 상태여야 한다.
+def playback_snapshot_locked(playlist_id, response):
+    state = playback_response(playback_manager.get_queue(playlist_id, db_path=DB_PATH), response)
+    songs = [{**song_with_cover(song), 'audio_url': f"/api/songs/{song['id']}/audio",
+              'audio_available': playable(song)} for song in load_songs()['songs']]
+    playlist = playlist_with_covers(playlist_manager.get_playlist(playlist_id, db_path=DB_PATH))
+    history = playback_manager.get_history(playlist_id, db_path=DB_PATH)
+    pending = pending_auto_requests()
+    current_song = next((song for song in songs if state['current'] and song['id'] == state['current']['song_id']), None)
+    if current_song:
+        with database_manager.transaction(DB_PATH, immediate=False) as db:
+            pin = current_analysis_pin(db, playlist_id, state['current'])
+        if pin:
+            current_song = {**{k: v for k, v in current_song.items() if k not in ('analysis', 'highlight', 'playback_modes', 'playback_durations')}, **pin['fields']}
     return {'schema_version': 1, 'playlist': playlist, 'queue': state, 'history': history,
             'current_playback_song': current_song,
             'songs': songs, 'pending_requests': pending,
             'order_policy': {'recent_group_size': DEFAULT_POLICY.recent_group_size,
                              'energy_threshold': DEFAULT_POLICY.energy_threshold,
                              'bpm_threshold': DEFAULT_POLICY.bpm_threshold}}
+
+
+@app.get('/api/playback/snapshot')
+async def get_playback_snapshot(response: Response):
+    # 독립 재생용 데이터의 기반 규격. 이 응답 자체가 오프라인 음원 배포를 의미하지는 않음
+    with data_lock:
+        reconcile_missing_audio_locked()
+        return playback_snapshot_locked(default_playlist_id(), response)
+
+
+def playback_overview_locked(playlist_id, response):
+    # 한 번의 응답에서 동일 시점의 재생 상태와 보관함을 제공한다.
+    snapshot = playback_snapshot_locked(playlist_id, response)
+    available = available_playlist_songs_locked(playlist_id, raw_songs=snapshot['songs'],
+                                               playlist=snapshot['playlist'], pending=snapshot['pending_requests'])
+    response.headers['Cache-Control'] = 'no-store'
+    return {'snapshot': snapshot, 'available': available}
+
+
+@app.get('/api/playback/overview')
+async def get_playback_overview(response: Response):
+    with data_lock:
+        reconcile_missing_audio_locked()
+        return playback_overview_locked(default_playlist_id(), response)
+
+
+@app.post('/api/playback/bootstrap')
+async def bootstrap_playback(response: Response):
+    # 기존 초기 진입의 재생목록 동기화를 서버에서 먼저 실행해 중복 스냅샷 전송을 제거한다.
+    # 관리 미활성화 상태에서는 기존 설정 활성화 절차를 그대로 사용한다.
+    with data_lock:
+        reconcile_missing_audio_locked()
+        playlist_id = default_playlist_id()
+        with database_manager.transaction(DB_PATH) as db:
+            if playback_state.load(db, playlist_id) is None:
+                response.headers['Cache-Control'] = 'no-store'
+                return {'managed': False}
+            sync_playback_membership(db, playlist_id)
+        return {'managed': True, **playback_overview_locked(playlist_id, response)}
 
 
 # ============================================================
