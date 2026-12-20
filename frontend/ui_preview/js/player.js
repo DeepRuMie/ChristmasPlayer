@@ -551,7 +551,7 @@ class ChristmasPlayerPreview {
     }
     error(message,action=null){
         clearTimeout(this.errorTimer);
-        const errorBox=$("error");
+        const errorBox=$("error");errorBox.style.backgroundColor="";
         // 사용자 CSS를 덮어쓰지 않고 경고 메시지의 글자 크기와 내부 여백만 조정한다.
         Object.assign(errorBox.style,{
             fontSize:"clamp(14px, 1.35cqw, 18px)",
@@ -1829,7 +1829,7 @@ function waitForMedia(audio,ready,events,timeout=15000,signal=null){
         let timer;
         const clear=()=>{clearTimeout(timer);for(const event of events)audio.removeEventListener(event,check);audio.removeEventListener('error',fail);signal?.removeEventListener('abort',abort)};
         const abort=()=>{clear();reject(new Error('음원 준비 취소'))};
-        const fail=()=>{clear();reject(new Error('음원 파일을 불러오거나 디코딩할 수 없습니다.'))};
+        const fail=()=>{clear();reject(Object.assign(new Error('음원 파일을 불러오거나 디코딩할 수 없습니다.'),{mediaCode:audio.error?.code}))};
         const check=()=>{if(audio.error)fail();else if(ready()){clear();resolve()}};
         for(const event of events)audio.addEventListener(event,check);audio.addEventListener('error',fail);
         timer=setTimeout(()=>{clear();reject(new Error('음원 준비 시간이 초과되었습니다.'))},timeout);signal?.addEventListener('abort',abort,{once:true});if(signal?.aborted)abort();else check();
@@ -1841,8 +1841,9 @@ class ChristmasPlayerAudioBase extends ChristmasPlayerServerView {
         super(provider);
         this.audioEngineEnabled=true;this.session=null;this.audioTransition=false;this.terminalTimer=null;
         this.lastCheckpointAt=0;this.crossfade=null;this.fadeFailedKey=null;this.initialAudio=null;
+        if(this.safariContinuity)this.safariTrace('준비 완료');
         // 앱 전환 또는 페이지 종료 시 위치만 저장한다. 서버 세션을 종료하지 않는다.
-        window.addEventListener('pagehide',()=>{this.cancelInitialAudio();this.cancelCrossfade();this.savePlaybackCheckpoint(true)});
+        window.addEventListener('pagehide',()=>{this.stopAuto();this.cancelInitialAudio();this.cancelCrossfade();this.savePlaybackCheckpoint(true)});
         document.addEventListener('visibilitychange',()=>{if(document.hidden)this.savePlaybackCheckpoint(true)});
         // 시간 표시와 구간 전환은 실제 재생 위치만 사용한다. 가상의 경과시간은 만들지 않는다.
         setInterval(()=>this.mediaTick(),50);
@@ -2021,7 +2022,7 @@ class ChristmasPlayerAudioBase extends ChristmasPlayerServerView {
     }
     async prepareAudio(track,mode,{signal=null,initial=false}={}){
         if(!initial)this.cancelInitialAudio();
-        if(!track||track.audio_available===false||!track.song_id)throw new Error('재생 가능한 음원이 없습니다.');
+        if(!track||track.audio_available===false||!track.song_id)throw Object.assign(new Error('재생 가능한 음원이 없습니다.'),{permanent:true});
         const audio=new Audio();audio.preload='auto';audio.setAttribute('playsinline','');this.setAudioVolume(audio);
         try{
             audio.src='/api/songs/'+encodeURIComponent(track.song_id)+'/audio';audio.load();
@@ -2071,15 +2072,197 @@ class ChristmasPlayerAudioBase extends ChristmasPlayerServerView {
             }finally{if(prepared&&prepared!==this.session)releaseAudio(prepared.audio)}
         });
     }
-    discardSession(){
+    // 사파리에서 일반 자동 전환에만 기존 재생 요소를 유지한다.
+    get safariContinuity(){
+        const ua=navigator.userAgent||'';
+        return /AppleWebKit/.test(ua)&&/Safari/.test(ua)&&/Version\//.test(ua)&&
+            !/Chrome|Chromium|CriOS|FxiOS|EdgiOS|OPiOS|Android/.test(ua);
+    }
+    safariTrace(stage,detail=''){
+        if(!this.safariContinuity)return;
+        const log=window.ChristmasSafariLog??=[];
+        log.push({at:new Date().toISOString(),stage,detail,hidden:document.hidden});
+        if(log.length>100)log.shift();
+        if(new URLSearchParams(location.search).get('diag')==='1'){
+            let el=$('safariContinuityStatus');
+            if(!el){
+                el=document.createElement('div');el.id='safariContinuityStatus';
+                el.style.cssText='position:fixed;bottom:4px;left:4px;z-index:99999;background:#17342f;color:white;font:12px sans-serif;padding:4px;pointer-events:none';
+                document.body.appendChild(el);
+            }
+            el.textContent='S2 · '+stage+' '+detail;
+        }
+    }
+    // 개발 09-02. 자동 전환 하나에 복구 작업 하나만 연결한다.
+    beginAuto(s){
+        if(this.autoJob)return this.autoJob;
+        const from=s?.identity||playbackIdentity(this.state().current);
+        return this.autoJob={from,attempt:0,controller:new AbortController(),sent:false,
+            confirmed:false,to:null,source:s,errors:0};
+    }
+    autoNotice(job,message){
+        if(this.autoJob!==job)return;
+        this.error(message,{label:'중단',run:()=>{if(this.autoJob===job)this.stopAuto('자동 복구를 중단했습니다.')}});
+        clearTimeout(this.errorTimer);
+        job.notice=$('error')?.lastChild;
+    }
+    stopAuto(message=''){
+        const j=this.autoJob;if(!j)return;
+        this.autoJob=null;clearTimeout(j.timer);j.controller.abort();
+        if(j.notice&&$('error')?.lastChild===j.notice)$('error').hidden=true;
+        if(j.playing&&this.session===j.playing){j.playing.audio.pause();this.syncAudioUI()}
+        if(j.held&&j.held!==this.session?.audio)releaseAudio(j.held);
+        if(message)this.error(message);
+    }
+    completeAuto(j){
+        if(this.autoJob!==j)return;
+        j.playing=null;
+        const notify=j.attempt>0&&!!this.session&&!this.session.audio.paused;
+        this.stopAuto();
+        if(notify){
+            this.error('연속 재생이 정상적으로 복구되었습니다.');
+            const box=$('error');box.style.backgroundColor='#254e40';
+        }
+    }
+    // 권한·파일 오류는 재요청으로 해결되지 않는다. 일시 장애만 간격을 두고 다시 시도한다.
+    retryAuto(j,error={}){
+        if(!j||this.autoJob!==j||j.timer!=null)return;
+        j.playing=null;
+        if(error.name==='NotAllowedError'){
+            this.stopAuto();this.error('브라우저가 자동 재생을 제한했습니다.',{label:'재생',run:()=>this.toggleAudio()});return;
+        }
+        const permanent=error.permanent||error.name==='NotSupportedError'||[3,4].includes(error.mediaCode)||
+            (error.status>=400&&error.status<500&&![408,409,425,429].includes(error.status));
+        if(permanent||error instanceof TypeError||error instanceof ReferenceError){this.stopAuto(error.message||'이 곡을 재생할 수 없습니다.');return}
+        if(error.code==='RESPONSE'&&!error.outcomeUnknown&&!error.committed&&++j.errors>=3){
+            this.stopAuto('서버 응답 형식을 확인할 수 없습니다. 새로고침해 주세요.');return;
+        }
+        const delay=[500,1000,2000,4000][j.attempt]??5000;
+        j.attempt++;
+        this.autoNotice(j,'연속 재생 복구 중 · '+j.attempt+'차 시도까지 '+delay/1000+'초');
+        j.timer=setTimeout(()=>{j.timer=null;void this.runAutoRetry(j)},delay);
+    }
+    async runAutoRetry(j){
+        if(this.autoJob!==j||j.running)return;
+        j.running=true;
+        try{
+            if(this.audioTransition||this.queueWriteBusy||this.gestureBusy||this.provider.busy||
+                this.addWriteBusy||this.panelWriteBusy||this.panelRefreshBusy||this.pendingSettings?.length){
+                this.retryAuto(j);return;
+            }
+            this.autoNotice(j,'연속 재생 복구 중 · '+j.attempt+'차 시도');
+            // 응답 유실 시 동일한 곡명이라도 재생 항목 번호·생성 시각이 다를 수 있다.
+            const state=await this.provider.refresh();
+            if(this.autoJob!==j)return;
+            const id=playbackIdentity(state.current);
+            this.applyServerState(state);
+            if(this.autoJob!==j)return;
+            if(this.queueUncertain||this.addUncertain||this.panelUncertain){
+                this.stopAuto('다른 변경 요청의 결과가 불확실합니다. 새로고침해 주세요.');return;
+            }
+            if(!this.canQueueWrite()){this.retryAuto(j);return}
+            if(!id){this.stopAuto();return}
+            if(this.session?.identity===id&&!this.session.terminal&&!this.session.audio.paused&&!this.session.audio.error){
+                this.completeAuto(j);return;
+            }
+            if(!j.confirmed&&id===j.from&&!j.committed){
+                // 서버에 기존 항목이 남아 있는 경우에만 전환한다. 이전 상태로 보낸 요청은 서버 버전 검사로 보호된다.
+                if(this.session!==j.source||this.session.terminal!=='ended'||
+                    (j.sent&&j.revision!==state.state_revision)){
+                    this.stopAuto('재생 상태가 변경되었습니다. 현재 곡을 확인해 주세요.');return;
+                }
+                await this.advanceAudio(true);return;
+            }
+            if(j.confirmed?id!==j.to:(!j.sent||id===j.from||
+                (j.expected?j.expected!==id:!j.song||j.song!==state.current.song_id))){
+                this.stopAuto('재생 항목이 변경되어 자동 복구를 중단했습니다.');return;
+            }
+            j.confirmed=true;j.to=id;
+            if(this.session?.terminal==='error'&&this.safariContinuity){
+                j.held=this.session.audio;this.discardSession(true);
+            }
+            if(state.current.audio_available===false){this.stopAuto('음원이 누락되었습니다. 다른 곡을 선택해 주세요.');return}
+            // 이미 다음 곡이 확정됐다면 서버 전환 없이 해당 곡만 재생한다.
+            await this.transport(async()=>{
+                const s=this.session;
+                if(s&&s.identity===id&&!s.terminal&&!s.audio.error){
+                    if(s.audio.paused)await this.playSession();
+                    return;
+                }
+                if(j.held&&this.safariContinuity){
+                    await this.safariAdvance(j.source,{state},j);return;
+                }
+                const p=await this.prepareAudio(state.current,state.current.playback_mode,{signal:j.controller.signal});
+                if(this.autoJob!==j||playbackIdentity(this.state().current)!==id){releaseAudio(p.audio);return}
+                this.attachAudio(p,state.current);await this.playSession();
+            },{natural:true});
+        }catch(error){this.retryAuto(j,error)}
+        finally{j.running=false}
+    }
+    async requestAutoNext(j,candidate,reservation){
+        if(this.autoJob!==j)throw new Error('자동 전환이 취소되었습니다.');
+        const context=this.provider.context();
+        if(playbackIdentity(this.state().current)!==j.from)throw Object.assign(new Error('현재 곡이 변경되었습니다.'),{permanent:true});
+        j.expected=reservation?playbackIdentity({...reservation,song_id:candidate?.song_id}):null;
+        j.song=candidate?.song_id;j.revision=context.expected_revision;j.sent=true;
+        const result=await this.provider.next(context,{natural:true,reservation});
+        if(this.autoJob!==j){this.applyServerState(result.state);throw new Error('자동 전환이 취소되었습니다.')}
+        j.confirmed=true;j.to=playbackIdentity(result.state.current);
+        return result;
+    }
+    async safariAdvance(s,result,j=this.autoJob){
+        const track=result.state.current;
+        if(!track||(this.session!==s&&!j?.held))return this.acceptAudioResult(result,null,false,{transitionFrom:s.songId});
+        const audio=j?.held||s.audio;
+        if(j)j.held=audio;
+        this.discardSession(true);
+        let attached=false;
+        try{
+            // 서버가 확정한 곡만 사용한다. 실패해도 다음 곡 요청을 다시 보내지 않는다.
+            this.queueTransitionFrom=s.songId;
+            try{this.applyServerState(result.state)}finally{this.queueTransitionFrom=null}
+            this.safariTrace('곡 정보 대기',String(track.song_id));
+            audio.preload='auto';
+            audio.src='/api/songs/'+encodeURIComponent(track.song_id)+'/audio';
+            audio.load();
+            // 재생 전에는 실제 데이터가 도착하지 않을 수 있으므로 메타데이터만 기다린다.
+            await waitForMedia(audio,()=>audio.readyState>=1&&Number.isFinite(audio.duration)&&audio.duration>0,
+                ['loadedmetadata','durationchange','loadeddata','canplay'],15000,j?.controller.signal);
+            if(j&&this.autoJob!==j)return;
+            if(this.session||playbackIdentity(this.state().current)!==playbackIdentity(track))
+                throw new Error('재생목록이 변경되었습니다. 현재 곡을 확인해 주세요.');
+            const mode=track.playback_mode;
+            const {ranges,fallback}=audioRanges(track,mode,audio.duration);
+            if(ranges[0].start>0)audio.currentTime=ranges[0].start;
+            const p={audio,ranges,fallback,mode,songId:track.song_id,index:0,
+                total:ranges.reduce((n,r)=>n+r.end-r.start,0),identity:null,terminal:false};
+            this.attachAudio(p,track);attached=true;if(j)j.held=null;
+            this.safariTrace('연속 재생 요청');
+            await this.playSession();
+        }catch(error){
+            if(!attached&&this.session?.audio!==audio&&!j)releaseAudio(audio);
+            this.safariTrace('인계 실패',error.name);
+            throw error;
+        }
+    }
+    discardSession(keepAudio=false){
         this.cancelCrossfade();this.fadeFailedKey=null;
         const s=this.session;this.session=null;clearTimeout(this.terminalTimer);this.terminalTimer=null;
-        if(s)releaseAudio(s.audio);this.playing=false;
+        if(s){
+            for(const [event,handler] of s.sessionListeners||[])s.audio.removeEventListener(event,handler);
+            if(keepAudio===true)s.audio.pause();else releaseAudio(s.audio);
+        }
+        this.playing=false;
     }
     applyServerState(state){
         // 다른 세션에서 현재곡이 변경되면 로컬의 이전 음원을 즉시 중지한다.
         this.pruneInitialAudio(state);
-        if(this.session&&this.session.identity!==playbackIdentity(state.current))this.discardSession();
+        if(this.session&&this.session.identity!==playbackIdentity(state.current)){
+            const j=this.autoJob;
+            if(j&&j.sent&&j.source===this.session&&this.safariContinuity&&this.session.terminal==='ended'&&!this.committingAudio){
+                j.held=this.session.audio;this.discardSession(true);
+            }else this.discardSession();
+        }
         else if(this.crossfade&&this.fadeCandidate(state)?.key!==this.crossfade.key)this.cancelCrossfade();
         super.applyServerState(state);
     }
@@ -2113,10 +2296,14 @@ class ChristmasPlayerAudioBase extends ChristmasPlayerServerView {
         this.discardSession();const s=prepared;this.session=s;s.identity=playbackIdentity(track);this.activeMode=track.playback_mode;
         if(same)this.playing=!s.audio.paused&&!s.terminal;
         this.setAudioVolume(s.audio);
-        for(const event of ['playing','pause','seeked'])s.audio.addEventListener(event,()=>{if(this.session===s){this.syncAudioUI();this.savePlaybackCheckpoint(true)}});
-        s.audio.addEventListener('timeupdate',()=>{if(this.session===s)this.mediaTick()});
-        s.audio.addEventListener('ended',()=>{if(this.session===s)this.mediaTick(true)});
-        s.audio.addEventListener('error',()=>{if(this.session===s&&!s.terminal){this.cancelCrossfade();s.terminal='error';s.audio.pause();this.syncAudioUI();this.error('재생 중 음원 오류가 발생했습니다.');this.finishAudioError(s)}});
+        // 요소를 다시 사용하기 전에 직전 곡의 이벤트를 모두 해제한다.
+        s.sessionListeners=[];
+        const on=(event,handler)=>{s.audio.addEventListener(event,handler);s.sessionListeners.push([event,handler])};
+        for(const event of ['playing','pause','seeked'])on(event,()=>{if(this.session===s){this.syncAudioUI();this.savePlaybackCheckpoint(true)}});
+        on('timeupdate',()=>{if(this.session===s)this.mediaTick()});
+        on('ended',()=>{if(this.session===s)this.mediaTick(true)});
+        on('error',()=>{if(this.session===s&&!s.terminal){this.cancelCrossfade();s.terminal='error';s.audio.pause();this.syncAudioUI();if(this.autoJob?.playing===s){this.autoJob.failure=Object.assign(new Error('음원 재생 오류가 발생했습니다.'),{mediaCode:s.audio.error?.code});return}
+            this.error('재생 중 음원 오류가 발생했습니다.');this.finishAudioError(s)}});
         // 동일 곡 내부 인계에서는 커버와 목록 전체를 다시 갱신하지 않는다. 실제 상태가 바뀌면 기존 갱신을 수행한다.
         if(sameMetadata){this.renderProgress();this.renderPlaying();if(wasPlaying!==this.playing)this.renderQueue()}
         else{this.renderCurrent();this.renderQueue()}
@@ -2126,14 +2313,29 @@ class ChristmasPlayerAudioBase extends ChristmasPlayerServerView {
     async playSession(feedback=false){
         const s=this.session;if(!s||s.terminal)return;
         if(s.playPending)return;
+        const j=this.autoJob;
+        if(j)j.playing=s;
         s.playPending=true;let timer;
         try{
             await Promise.race([s.audio.play(),new Promise((_,reject)=>{timer=setTimeout(()=>reject(new Error('재생 시작 시간 초과')),15000)})]);
-            if(this.session===s){this.syncAudioUI();if(feedback)this.showCoverFeedback()}
-        }catch(error){if(this.session===s){this.playbackDisplayHold=false;s.audio.pause();this.syncAudioUI();if(error.name==='NotAllowedError')this.error('브라우저가 자동 재생을 제한했습니다. 재생 버튼을 다시 눌러 주세요.');else this.error('음원 재생을 시작하지 못했습니다. 다시 시도해 주세요.')}}
+            if(this.session===s){
+                if(j&&this.autoJob!==j){s.audio.pause();return}
+                if(j&&(s.audio.paused||s.audio.error||s.audio.ended))throw new Error('음원 재생이 시작되지 않았습니다.');
+                if(this.safariContinuity)this.safariTrace('재생 시작',String(s.songId));
+                this.syncAudioUI();if(feedback)this.showCoverFeedback()
+            }
+        }catch(error){if(this.session===s){this.playbackDisplayHold=false;
+            if(this.safariContinuity){
+                this.safariTrace('재생 실패',error.name);
+                if(this.audioTransition)this.safariPlayFailed=true;
+            }
+            s.audio.pause();this.syncAudioUI();
+            if(j){if(this.autoJob===j)j.failure??=error;return}
+            if(error.name==='NotAllowedError')this.error('브라우저가 자동 재생을 제한했습니다. 재생 버튼을 다시 눌러 주세요.');else this.error('음원 재생을 시작하지 못했습니다. 다시 시도해 주세요.')}}
         finally{clearTimeout(timer);s.playPending=false}
     }
     async toggleAudio(feedback=false){
+        if(this.autoJob){this.stopAuto('자동 복구를 중단했습니다.');return}
         if(this.audioTransition)return;
         const s=this.session;
         if(s&&s.identity===playbackIdentity(this.state().current)){
@@ -2145,6 +2347,7 @@ class ChristmasPlayerAudioBase extends ChristmasPlayerServerView {
         return this.startAudio(this.state().cycle?.status==='ended'?null:this.displayTrack(),feedback);
     }
     select(track){
+        this.stopAuto();
         if(track.audio_available===false){this.openSongEditor(track.song_id);return}
         if(this.audioTransition)return;
         const s=this.session;
@@ -2153,18 +2356,32 @@ class ChristmasPlayerAudioBase extends ChristmasPlayerServerView {
         return this.startAudio(track);
     }
     async transport(action,{natural=false}={}){
-        if(this.audioTransition)return false;
+        const j=natural?(this.autoJob||this.beginAuto(this.session)):null;
+        if(this.audioTransition){if(j)this.retryAuto(j);return false}
         if(!this.canQueueWrite()){
-            if(!natural)this.error('최신 서버 상태를 확인할 수 없거나 다른 요청을 처리 중입니다.');
+            if(j)this.retryAuto(j);else this.error('최신 서버 상태를 확인할 수 없거나 다른 요청을 처리 중입니다.');
             return false;
         }
         // 이미 재생 중인 곡 인계에만 표시를 유지하고, 종료/실패 시 반드시 해제한다.
+        this.safariPlayFailed=false;
         this.playbackDisplayHold=!!this.playbackDisplayActive();
         if(this.session)this.session.naturalDisplayPending=false;
         this.audioTransition=true;this.queueWriteBusy=true;let success=false;
-        try{await action();success=true;this.statusFailures=0;this.scheduleStatusRefresh()}
+        try{
+            if(j)j.failure=null;
+            await action();
+            if(j&&this.autoJob!==j)return false;
+            if(j?.failure)throw j.failure;
+            success=!this.safariPlayFailed;this.statusFailures=0;this.scheduleStatusRefresh();
+            if(j)this.completeAuto(j);
+        }
         catch(error){
             this.playbackDisplayHold=false;
+            if(j){
+                if(error.committed)j.committed=true;
+                this.retryAuto(j,error);
+                return false;
+            }
             if(error.committed||error.outcomeUnknown){this.queueUncertain=true;this.addUncertain=true;this.panelUncertain=true;this.discardSession();this.scheduleStatusRefresh(true)}
             if(!this.provider.stale&&this.provider.initialized)this.applyServerState(this.provider.state());
             this.error(error.message||'재생 제어에 실패했습니다.');
@@ -2195,6 +2412,7 @@ class ChristmasPlayerAudioBase extends ChristmasPlayerServerView {
         });
     }
     async removeCurrentTrack(track){
+        this.stopAuto();
         // 기존 전환 잠금과 오류 복구 정책을 그대로 사용한다.
         return this.transport(async()=>{
             if(playbackIdentity(this.state().current)!==playbackIdentity(track))throw new Error('현재곡이 변경되었습니다. 다시 조작해 주세요.');
@@ -2209,22 +2427,25 @@ class ChristmasPlayerAudioBase extends ChristmasPlayerServerView {
         });
     }
     async acceptAudioResult(result,prepared,feedback=false,{play=true,transitionFrom=null}={}){
-        const track=result.state.current;
+        const track=result.state.current,j=this.autoJob;
         // 자연 곡 전환이 확정된 최초의 목록 갱신에만 효과를 허용한다.
         this.queueTransitionFrom=transitionFrom;
         try{this.applyServerState(result.state)}finally{this.queueTransitionFrom=null}
         if(!track){if(prepared)releaseAudio(prepared.audio);this.discardSession();this.renderCurrent();this.renderQueue();return}
         try{
-            if(!prepared||prepared.songId!==track.song_id||prepared.mode!==track.playback_mode||JSON.stringify(prepared.ranges)!==JSON.stringify(audioRanges(track,track.playback_mode,prepared.audio.duration).ranges)){if(prepared)releaseAudio(prepared.audio);prepared=await this.prepareAudio(track,track.playback_mode)}
+            if(!prepared||prepared.songId!==track.song_id||prepared.mode!==track.playback_mode||JSON.stringify(prepared.ranges)!==JSON.stringify(audioRanges(track,track.playback_mode,prepared.audio.duration).ranges)){if(prepared)releaseAudio(prepared.audio);prepared=await this.prepareAudio(track,track.playback_mode,{signal:j?.controller.signal})}
+            if(j&&this.autoJob!==j){releaseAudio(prepared.audio);return}
             this.attachAudio(prepared,track);if(play)await this.playSession(feedback);
         }catch(error){
             if(prepared&&prepared!==this.session)releaseAudio(prepared.audio);
+            if(j)throw error;
             // 전환 후 실제 음원 준비에 실패한 항목은 정상 재생으로 기록하지 않는다.
             if(playbackIdentity(this.state().current)===playbackIdentity(track)&&!this.provider.stale){this.applyServerState((await this.provider.finishInterrupted(this.provider.context(),{confirmed:true})).state)}
             throw error;
         }
     }
     async previousAudio(){
+        this.stopAuto();
         if(!this.audioTransition)this.cancelCrossfade();
         const s=this.session,current=this.state().current;
         const elapsed=s?this.elapsedAudio(s):readPlaybackCheckpoint(current);
@@ -2250,9 +2471,11 @@ class ChristmasPlayerAudioBase extends ChristmasPlayerServerView {
         });
     }
     async advanceAudio(natural=false){
+        if(!natural)this.stopAuto();
         if(!this.audioTransition)this.cancelCrossfade();
         const s=this.session,current=this.state().current;
         if(natural&&(!s||s.terminal!=='ended'))return false;
+        const j=natural?this.beginAuto(s):null;
         if(natural)s.naturalDisplayPending=this.hasNaturalSuccessor()&&this.canQueueWrite()&&!this.audioTransition;
         return this.transport(async()=>{
             let prepared=null;
@@ -2263,11 +2486,13 @@ class ChristmasPlayerAudioBase extends ChristmasPlayerServerView {
                 const repeat=natural&&mode==='C'&&state.settings.repeat_mode==='one'&&state.current?.playback_mode==='C'&&state.members.some(t=>t.song_id===state.current.song_id);
                 const forward=state.navigation?.forward_song_id;
                 const candidate=repeat?state.current:forward?state.members.find(t=>t.song_id===forward):state.waiting[0];
-                if(candidate)prepared=await this.prepareAudio(candidate,mode);
+                const retain=natural&&this.safariContinuity&&this.session===s;
+                if(candidate&&!retain)prepared=await this.prepareAudio(candidate,mode,{signal:j?.controller.signal});
                 const waiting=candidate&&state.waiting.find(t=>t.song_id===candidate.song_id);
                 // 예약 가능한 대기곡의 identity를 함께 제출한다. 새 주기는 서버가 결정한다.
                 const reservation=waiting?this.provider.reserve(waiting):undefined;
-                const result=await this.provider.next(this.provider.context(),{natural,reservation});
+                const result=j?await this.requestAutoNext(j,candidate,reservation):await this.provider.next(this.provider.context(),{natural,reservation});
+                if(retain)return this.safariAdvance(s,result);
                 await this.acceptAudioResult(result,prepared,false,{transitionFrom:natural?current?.song_id:null});prepared=null;
             }finally{if(prepared&&prepared!==this.session)releaseAudio(prepared.audio)}
         },{natural});
@@ -2366,7 +2591,7 @@ class ChristmasPlayerAudioBase extends ChristmasPlayerServerView {
             const candidate=this.fadeCandidate();
             if(candidate?.key!==f.key)throw new Error('예정곡이 변경되었습니다. 재생 버튼을 눌러 계속해 주세요.');
             const reservation=this.provider.reserve(candidate.target);
-            const result=await this.provider.next(this.provider.context(),{natural:true,reservation});
+            const result=await this.requestAutoNext(this.autoJob,candidate.target,reservation);
             await this.acceptAudioResult(result,p,false,{transitionFrom:this.queueFadeHandled===f?null:s.songId});
         },{natural:true});
         clearInterval(guardTimer);p.audio.removeEventListener('timeupdate',guard);this.committingAudio=null;
@@ -2397,8 +2622,10 @@ class ChristmasPlayerAudioBase extends ChristmasPlayerServerView {
     }
     scheduleNaturalEnd(s){
         if(this.session!==s||s.terminal!=='ended')return;
-        if(this.provider.stale||this.queueUncertain||this.addUncertain||this.panelUncertain){s.naturalDisplayPending=false;this.renderPlaying();this.error('재생이 끝났지만 서버 연결을 확인할 수 없습니다. 연결 복구 후 재생 버튼을 눌러 주세요.');return}
-        if(!this.canQueueWrite()||this.audioTransition){s.naturalDisplayPending=false;this.renderPlaying();this.terminalTimer=setTimeout(()=>this.scheduleNaturalEnd(s),100);return}
+        if(this.autoJob)return;
+        if(!this.canQueueWrite()||this.audioTransition){
+            s.naturalDisplayPending=false;this.renderPlaying();this.retryAuto(this.beginAuto(s));return;
+        }
         this.advanceAudio(true);
     }
     finishAudioError(s){
@@ -2793,6 +3020,7 @@ class ChristmasPlayerSystemMedia {
         const v=this.view,s=v.session;
         // 전환 확정 중의 일시정지는 잃지 않고 기존 전환이 종료된 후 실행한다.
         if(action==='pause'){
+            if(v.autoJob){v.stopAuto();this.pauseRequested=false;return}
             if(v.audioTransition){this.pauseRequested=true;return}
             this.pauseRequested=false;
             if(s&&!s.terminal&&this.isPlaying()){
