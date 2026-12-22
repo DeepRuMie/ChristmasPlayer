@@ -163,7 +163,7 @@ def run_verification(args, root, report):
             'mp3_available': audio_status == 200 and audio_path.is_file() and audio_path.read_bytes() == audio_bytes,
             'playlist_membership': playlist_status == 200 and playlist['playlist']['song_ids'] == [sid] and not playlist['pending_requests'],
             'waiting_queue': queue_status == 200 and [item['song_id'] for item in queue['waiting']] == [sid],
-            'database_integrity': integrity and foreign_keys and schema == 5 and all(value == 1 for value in counts.values()),
+            'database_integrity': integrity and foreign_keys and schema == dm.SCHEMA_VERSION and all(value == 1 for value in counts.values()),
             'cover_response': cover_status == 200 and isinstance(image, bytes) and bool(image) and headers.get(b'content-type') in (b'image/jpeg', b'image/svg+xml'),
         }
         report['checks'] = checks

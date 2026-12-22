@@ -6,7 +6,37 @@ from pathlib import Path
 
 PROJECT_DIR = Path(__file__).resolve().parent.parent
 DB_PATH = PROJECT_DIR / 'data' / 'christmas.db'
-SCHEMA_VERSION = 5
+SCHEMA_VERSION = 6
+SUPPORTED_VERSIONS = (5, SCHEMA_VERSION)
+
+# 기존 버전 5의 전환은 백업 및 복제 검사를 마친 별도 도구에서만 허용한다.
+V6_EXTENSIONS = (
+    """CREATE TABLE audio_fingerprints (
+        song_id TEXT PRIMARY KEY NOT NULL REFERENCES songs(song_id) ON DELETE CASCADE,
+        algorithm TEXT NOT NULL, file_sha256 TEXT NOT NULL CHECK(length(file_sha256)=64),
+        file_size INTEGER NOT NULL CHECK(file_size>0), file_mtime_ns INTEGER NOT NULL,
+        duration REAL NOT NULL CHECK(duration>0), fingerprint BLOB NOT NULL
+        CHECK(length(fingerprint)>0 AND length(fingerprint)%4=0),
+        imported_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)""",
+    "CREATE INDEX idx_fp_sha256 ON audio_fingerprints(file_sha256)",
+    """CREATE TABLE song_sources (
+        video_id TEXT PRIMARY KEY NOT NULL CHECK(length(video_id)=11 AND video_id NOT GLOB '*[^a-zA-Z0-9_-]*'),
+        song_id TEXT NOT NULL REFERENCES songs(song_id) ON DELETE CASCADE,
+        source_url TEXT NOT NULL, method TEXT NOT NULL CHECK(method IN ('original','confirmed','exact_file')),
+        created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)""",
+    "CREATE INDEX idx_sources_song ON song_sources(song_id)",
+    "CREATE UNIQUE INDEX idx_original_source ON song_sources(song_id) WHERE method='original'",
+    """CREATE TABLE duplicate_decisions (
+        decision_id INTEGER PRIMARY KEY, request_id TEXT REFERENCES requests(request_id) ON DELETE SET NULL,
+        candidate_song_id TEXT REFERENCES songs(song_id) ON DELETE SET NULL,
+        query_sha256 TEXT NOT NULL CHECK(length(query_sha256)=64),
+        candidate_sha256 TEXT NOT NULL CHECK(length(candidate_sha256)=64),
+        algorithm TEXT NOT NULL, score REAL CHECK(score BETWEEN 0 AND 1),
+        decision TEXT NOT NULL CHECK(decision IN ('same','different','cancel')),
+        decided_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)""",
+    "CREATE INDEX idx_decision_request ON duplicate_decisions(request_id)",
+    "CREATE INDEX idx_decision_song ON duplicate_decisions(candidate_song_id)",
+)
 PLAYLIST_UNIQUE_INDEX = 'CREATE UNIQUE INDEX idx_playlist_songs_unique ON playlist_songs(playlist_id, song_id)'
 COUNTER_TARGETS = {
     'request': (('requests', 'request_id'),),
@@ -132,7 +162,7 @@ def transaction(db_path=DB_PATH, *, immediate=True):
         connection.close()
 
 
-def initialize_database(db_path=DB_PATH):
+def initialize_database(db_path=DB_PATH, *, new_version=SCHEMA_VERSION):
     # 기존 DB를 삭제하거나 카운터를 재설정하지 않음
     path = Path(db_path)
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -141,11 +171,16 @@ def initialize_database(db_path=DB_PATH):
         connection.execute('PRAGMA journal_mode = WAL')
         connection.execute('BEGIN IMMEDIATE')
         version = connection.execute('PRAGMA user_version').fetchone()[0]
+        create_v6 = version == 0 and new_version == 6
         if version == 0:
+            if new_version not in SUPPORTED_VERSIONS:
+                raise ValueError('신규 DB 버전 오류')
             existing = connection.execute("SELECT name FROM sqlite_master WHERE name NOT LIKE 'sqlite_%'").fetchall()
             if existing:
                 raise RuntimeError('버전이 없는 기존 DB입니다. 자동 초기화를 중단합니다.')
             for statement in SCHEMA:
+                if create_v6 and statement.startswith('CREATE TABLE requests '):
+                    statement = statement.replace("'registered'))", "'registered', 'fingerprinting', 'awaiting_confirmation', 'failed', 'cancelled'))")
                 connection.execute(statement)
             connection.executemany('INSERT INTO id_counters VALUES (?, 0)',
                                    [(key,) for key in COUNTER_TARGETS])
@@ -158,7 +193,7 @@ def initialize_database(db_path=DB_PATH):
                 raise RuntimeError(f'기존 중복 수록곡을 먼저 정리해야 합니다: {duplicate[0]} / {duplicate[1]}')
             connection.execute(PLAYLIST_UNIQUE_INDEX)
             version = 2
-        elif version not in (2, 3, 4, SCHEMA_VERSION):
+        elif version not in (2, 3, 4, *SUPPORTED_VERSIONS):
             raise RuntimeError(f'지원하지 않는 DB 스키마 버전: {version}')
         if version == 2:
             # 기존 수동 신청은 유지하고 자동 신청 여부와 실패 상태만 추가함
@@ -173,6 +208,20 @@ def initialize_database(db_path=DB_PATH):
             # 기존 7개 테이블의 행과 카운터는 변경하지 않고 제어 상태 테이블만 추가함
             connection.execute(PLAYBACK_STATE_SCHEMA)
             version = 5
+        if create_v6:
+            for statement in V6_EXTENSIONS:
+                connection.execute(statement)
+            version = 6
+        if version == 6:
+            # 부분 적용 상태를 빈 테이블로 가리지 않고 중단한다.
+            for statement in V6_EXTENSIONS:
+                name = statement.split(' ON ')[0].split(' (')[0].split()[-1]
+                found = connection.execute('SELECT sql FROM sqlite_master WHERE name=?', (name,)).fetchone()
+                if not found or found[0] != statement:
+                    raise RuntimeError(f'버전 6 스키마 확인 필요: {name}')
+            ddl = connection.execute("SELECT sql FROM sqlite_master WHERE name='requests'").fetchone()
+            if not ddl or any(f"'{v}'" not in ddl[0] for v in ('fingerprinting', 'awaiting_confirmation', 'failed', 'cancelled')):
+                raise RuntimeError('버전 6 신청 상태 확인 필요')
         connection.execute(f'PRAGMA user_version = {version}')
         # 기존 카운터 누락 시 자동 복구하지 않음
         for entity_type in COUNTER_TARGETS:

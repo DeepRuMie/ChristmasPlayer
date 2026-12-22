@@ -1,0 +1,35 @@
+/* 곡 추가와 중복 확인은 별도 버튼이며 숫자가 바뀌어도 아이콘 간격을 유지한다. */
+.queue-add{position:relative;display:flex;flex:none;--badge-size:clamp(15px,1.45cqw,22px);--badge-offset:max(12px,1.12cqw)}
+#reviewBadge[hidden]{display:none}
+#reviewBadge:not([hidden]){
+    position:absolute;z-index:1;top:calc(50% - var(--badge-offset));left:calc(50% + var(--badge-offset));
+    transform:translate(-50%,-50%);display:grid;place-items:center;min-width:24px;min-height:24px;
+    border:0;padding:0;background:transparent;border-radius:50%;cursor:pointer;
+}
+#reviewBadge span{
+    display:grid;place-items:center;box-sizing:border-box;min-width:var(--badge-size);height:var(--badge-size);
+    padding:0 .28em;border-radius:99px;color:white;background:#d52b3e;box-shadow:0 0 0 1.5px #173027;
+    font:700 calc(var(--badge-size) * .64)/1 Arial,sans-serif;white-space:nowrap;pointer-events:none;
+}
+#reviewBadge:hover span{background:#bc2033}
+@media(max-aspect-ratio:3/4){.queue-add{--badge-size:clamp(15px,3.65cqw,21px);--badge-offset:max(12px,2.6cqw)}}
+#songReview{max-width:min(92%,42rem);font-size:clamp(14px,1.24cqw,18px);width:42em;max-height:86dvh;padding:1.5em;border:1px solid #d4bc8740;border-radius:1.15em}
+#songReview .review-top,#songReview .review-actions,#songReview .review-end{display:flex;align-items:center;justify-content:space-between;gap:.75em;flex-wrap:wrap}
+#songReview h3{margin:0;font-family:var(--display-font);font-size:1.38em}
+#songReview button{font:inherit;padding:.65em .92em;line-height:1.35;border-radius:.65em;min-height:2.7em}
+#songReview button:disabled{opacity:.5}
+#songReview button:focus-visible,#reviewBadge:focus-visible{outline:2px solid var(--gold);outline-offset:2px}
+#songReview .review-note{font-size:.94em;line-height:1.6;margin:.6em 0 1em;color:var(--cream);word-break:keep-all}
+#songReview .review-card{margin:.7em 0;padding:1em 1.12em;background:#152d25;border-radius:.85em;overflow-wrap:anywhere}
+#songReview .review-card .review-top{color:var(--gold);font-size:.88em;margin-bottom:.62em}
+#songReview .review-card strong{display:block;font-size:1.14em;line-height:1.38}
+#songReview .review-artist{font-size:.92em;color:#c4d0c7;line-height:1.65}
+#songReview .review-actions{margin-top:.65em;font-size:.92em}
+#songReview .review-use{color:#10251f;background:var(--gold);font-weight:600}
+#songReview .review-listen{background:#304b40;color:var(--cream)}
+#songReview .review-listen[aria-pressed=true]{background:var(--burgundy)}
+#songReview .review-end{margin-top:1.1em}
+#songReview .review-new{background:var(--burgundy);color:var(--cream);flex:1}
+#songReview .review-cancel{color:#ffcdc8}
+#songReview .review-later{color:var(--gold);padding-right:.1em}
+@media(max-aspect-ratio:3/4){#songReview{padding:1.1em}#songReview .review-card{padding:.92em}#songReview .review-actions{gap:.45em}#songReview button{padding:.7em .76em}}

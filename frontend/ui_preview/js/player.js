@@ -310,7 +310,7 @@ function bindPlayerFullscreen(reportError){
 function bindPlayerKeyboardShortcuts(view){
     document.addEventListener('keydown',event=>{
         // 기존 키보드 조작, 한글 조합, 브라우저 조합키 및 모달의 입력을 우선한다.
-        if(event.defaultPrevented||event.isComposing||event.keyCode===229||event.ctrlKey||event.altKey||event.metaKey||event.shiftKey||$('modal')?.open)return;
+        if(event.defaultPrevented||event.isComposing||event.keyCode===229||event.ctrlKey||event.altKey||event.metaKey||event.shiftKey||$('modal')?.open||$('songReview')?.open)return;
         const target=event.target;
         if(target instanceof Element){
             if(target.closest('textarea,select,[role="textbox"]')||target.isContentEditable)return;
@@ -948,6 +948,7 @@ class ChristmasPlayerServerView extends ChristmasPlayerPreview {
             this.shuffled=state.settings.shuffle_enabled;
             // 개발 08-02: 목록 썸네일보다 먼저 현재곡 또는 첫 선택곡의 음원 준비를 시작한다.
             this.preloadInitialAudio?.(state);
+            this.songReview?.update(state);
             this.renderCurrent();this.renderQueue();this.renderMode();
             this.connectionLabel("연결됨",state.current?"서버 현재곡 조회 · 음원 미연동":state.waiting.length?"선택곡 미리보기 · 음원 미연동":"대기곡 없음 · 음원 미연동");
             if(state.unavailable_song_ids.length)this.error(`누락 음원 ${state.unavailable_song_ids.length}곡이 있습니다.`);
@@ -1538,6 +1539,7 @@ class ChristmasPlayerServerView extends ChristmasPlayerPreview {
         return (hints[error.status]?hints[error.status]+' ':'')+detail;
     }
     applyServerState(state){
+        this.songReview?.update(state);
         this.activeMode=state.current?.playback_mode||state.settings.selected_mode;
         this.showPendingSettings(state);
         this.renderCurrent();this.renderQueue();
@@ -1549,7 +1551,7 @@ class ChristmasPlayerServerView extends ChristmasPlayerPreview {
     }
     scheduleStatusRefresh(force=false,delay=null){
         clearTimeout(this.statusTimer);
-        const active=this.state().requests.some(r=>['queued','downloading','analyzing'].includes(r.processing_state));
+        const active=this.state().requests.some(r=>['queued','downloading','fingerprinting','analyzing'].includes(r.processing_state));
         // 처리 중에는 기존 3초, 유휴 상태에서는 30초마다 연결을 확인한다.
         // 실패 횟수에 따라 재조회 간격을 늘리되 30초를 넘지 않는다.
         const failures=this.statusFailures||0;
@@ -1772,13 +1774,17 @@ class ChristmasPlayerServerView extends ChristmasPlayerPreview {
             }
             for(const track of state.unavailableArchive||[]){const row=this.resultRow(track,null,()=>this.openSongEditor(track.song_id));row.querySelector('.track-artist').append(create('span','note',' · 누락 음원'));row.title='복원 불가 · 파일 진단';row.setAttribute('aria-label',track.title+' 누락 음원 파일 진단');body.append(row)}
         }else if(this.panel==='requests'){
-            const labels={queued:'접수',downloading:'다운로드 중',analyzing:'분석 중',failed:'실패'};
+            const labels={queued:'접수',downloading:'다운로드 중',fingerprinting:'지문 검사 중',awaiting_confirmation:'확인 대기',analyzing:'분석 중',failed:'실패'};
             const jobs=[...this.analysisJobs.entries()].filter(([,job])=>!['idle','succeeded'].includes(job.status));
             if(!state.requests.length&&!jobs.length)body.append(create('div','empty','처리 중이거나 실패한 신청이 없습니다.'));
             for(const [id,job] of jobs){const t=state.members.find(x=>x.song_id===id)||state.archive.find(x=>x.song_id===id)||{title:id,artist:''};const row=create('div','result-row');row.append(this.trackText(t),create('span','request-state',({queued:'재분석 대기',running:'재분석 중',succeeded:'재분석 완료',failed:'재분석 실패',unknown:'결과 확인 필요'}[job.status]||job.status)));body.append(row);if(job.error)body.append(create('div','message',job.error));}
             if(state.requests.some(request=>request.processing_state==='failed'))body.append(create('div','note','이용 권한과 원본 서비스 이용 조건을 확인한 뒤 재시도를 눌러 주세요.'));
             for(const request of state.requests){
                 const row=create('div','result-row');row.append(this.trackText(request),create('span','request-state',labels[request.processing_state]||request.processing_state));
+                if(request.processing_state==='awaiting_confirmation'){
+                    const inspect=create('button','retry','비교');inspect.type='button';inspect.disabled=blocked;
+                    inspect.onclick=()=>this.songReview?this.songReview.open(request):this.error('새로고침 후 다시 시도해 주세요.');row.append(inspect);
+                }
                 if(request.processing_state==='failed'){
                     const retry=create('button','retry','재시도');retry.type='button';retry.disabled=blocked;retry.onclick=()=>this.panelWrite('retry',request.request_id);row.append(retry);
                 }
@@ -3142,7 +3148,8 @@ if(location.protocol==="file:"){
     // 로딩 실패 시에도 가상의 곡과 가짜 재생 상태를 표시하지 않는다.
     const emptyProvider={state:()=>({current:null,waiting:[],completed:[],history:[],archive:[],requests:[]}),member:()=>null};
     const view=new ChristmasPlayerSystemMediaView(emptyProvider);
-    import("/player/js/api_provider.js").then(({ApiMusicProvider})=>{
+    if(typeof SongReview==='function'&&$('songReview')&&$('reviewBadge'))view.songReview=new SongReview(view);
+    import("/player/js/api_provider.js?review=07D").then(({ApiMusicProvider})=>{
         view.provider=new ApiMusicProvider();return view.initialize();
     }).catch(error=>{
         view.connectionLabel("연결 실패","공급자 로딩 실패 · 새로고침 필요");view.error(error.message || "API 공급자를 불러올 수 없습니다.");

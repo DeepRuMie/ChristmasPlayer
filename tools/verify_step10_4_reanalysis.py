@@ -91,7 +91,7 @@ def verify(song_id, root, report):
             all(next_song.get(key) == new_song.get(key) for key in ('analysis','highlight','playback_modes','playback_durations')))
         with dm.transaction(db_path, immediate=False) as db:
             checks['database_integrity'] = db.execute('PRAGMA integrity_check').fetchone()[0] == 'ok' and not db.execute('PRAGMA foreign_key_check').fetchall()
-            checks['schema_version_5'] = db.execute('PRAGMA user_version').fetchone()[0] == 5
+            checks['schema_version_current'] = db.execute('PRAGMA user_version').fetchone()[0] == dm.SCHEMA_VERSION
         report['checks'] = checks
         report['old_analyzed_at'] = song['analysis']['analyzed_at']
         report['new_analyzed_at'] = new_song['analysis']['analyzed_at']

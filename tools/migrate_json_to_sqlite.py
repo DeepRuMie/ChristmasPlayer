@@ -7,7 +7,7 @@ import tempfile
 from collections import Counter
 from pathlib import Path
 
-from backend.database_manager import PROJECT_DIR, SCHEMA_VERSION, transaction
+from backend.database_manager import PROJECT_DIR, SUPPORTED_VERSIONS, transaction
 
 FILES = ('songs.json', 'requests.json', 'playlists.json', 'id_counters.json')
 TABLE_COLUMNS = {
@@ -240,7 +240,7 @@ def migrate(data_dir, db_path, *, dry_run=False, backup_root=None):
               'counters': counters, 'backup': None, 'dry_run': dry_run}
     try:
         with transaction(db_path) as db:
-            if db.execute('PRAGMA user_version').fetchone()[0] != SCHEMA_VERSION:
+            if db.execute('PRAGMA user_version').fetchone()[0] not in SUPPORTED_VERSIONS:
                 raise MigrationError('대상 DB 스키마 버전이 올바르지 않습니다.')
             for table in (*TABLE_COLUMNS, 'playback_items'):
                 if db.execute(f'SELECT count(*) FROM {table}').fetchone()[0]:

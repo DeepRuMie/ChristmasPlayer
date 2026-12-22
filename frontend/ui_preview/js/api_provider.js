@@ -208,9 +208,18 @@ export class ApiMusicProvider {
     }
 
     // 상태 변경 후에는 서버에서 재조회한다. 충돌/네트워크 단절 시 무조건 재전송하지 않는다.
-    async _write(method, path, body) {
+    async readReview(id) {
+        return this._request("GET", "/api/requests/"+encodeURIComponent(id)+"/review", undefined, 90000);
+    }
+    async decideReview(id, choice) {
+        return this._exclusive(async()=>{
+            this._ready(false);
+            return this._write("POST","/api/requests/"+encodeURIComponent(id)+"/review",choice,90000);
+        });
+    }
+    async _write(method, path, body, timeoutMs) {
         let response;
-        try { response = await this._request(method, path, body); }
+        try { response = await this._request(method, path, body, timeoutMs); }
         catch (error) {
             this._stale = true;
             this._invalidate(error.status === 409 ? "conflict" : "write-error");

@@ -27,6 +27,7 @@ from fastapi.responses import FileResponse, JSONResponse, RedirectResponse
 from pydantic import BaseModel, Field, StrictInt, StrictBool, StrictStr
 from starlette.concurrency import run_in_threadpool
 
+from backend import duplicate_review
 from backend import database_manager, data_repository, playlist_manager, cover_manager, playback_manager
 from backend.playback_order import DEFAULT_POLICY
 from backend import music_metadata, frontend_files, playback_state
@@ -80,10 +81,13 @@ async def lifespan(app: FastAPI):
     database_manager.initialize_database(DB_PATH)
     # 이전 서버에서 중단된 자동 요청은 임의 재다운로드하지 않고 재시도 가능 상태로 복구함
     with data_lock, database_manager.transaction(DB_PATH) as db:
+        # 지문 계산 도중 중단되면 다음 시작 시 검토할 수 있게 한다.
+        if duplicate_review.enabled(db):
+            db.execute("UPDATE requests SET status='awaiting_confirmation' WHERE status='fingerprinting'")
         db.execute("""UPDATE requests SET status = 'waiting_audio'
                       WHERE auto_process = 1 AND status IN ('importing', 'analyzing')""")
         db.execute("""UPDATE requests SET processing_error = COALESCE(processing_error, ?)
-                      WHERE auto_process = 1 AND status != 'registered'""",
+                      WHERE auto_process = 1 AND status NOT IN ('registered','awaiting_confirmation','cancelled')""",
                    ('서버 재시작으로 처리 중단: 동일 URL로 다시 신청하여 재시도할 수 있습니다.',))
     with data_lock:
         reconcile_missing_audio_locked()
@@ -513,6 +517,25 @@ async def download_music_request(request_id: str):
     except UnsupportedAudioSource as error:
         raise HTTPException(status_code=422, detail=str(error)) from error
 
+    # 명시적 수동 다운로드도 출처가 확인된 경우 불필요한 다운로드를 생략한다.
+    with data_lock, database_manager.transaction(DB_PATH) as db:
+        current = get_target_request(load_requests(db), request_id)
+        if current != target:
+            raise HTTPException(409, "신청 상태가 바뀌었습니다.")
+        if duplicate_review.enabled(db) and current.get('reserved_song_id') is None:
+            ids = source_song_ids(db,source_key(source_url))
+            if ids:
+                automatic = db.execute("SELECT auto_process FROM requests WHERE request_id=?", (request_id,)).fetchone()[0]
+                if len(ids)!=1 or automatic:
+                    raise HTTPException(409, "신청 중 같은 영상이 등록되었습니다. 보관곡을 확인해 주세요.")
+                sid = next(iter(ids))
+                song = next((s for s in load_songs(db)['songs'] if s['id']==sid),None)
+                if not song or not playable(song):
+                    raise HTTPException(409, "기존 음원 파일과 분석 정보를 확인하세요.")
+                done = dict(current,status='registered',song_id=sid,completed_at=datetime.now().isoformat(timespec='seconds'))
+                save_request(done,current,db)
+                return dict(request_id=request_id,reused=True,song=song_with_cover(song))
+
     # 기존 준비 기능으로 곡 ID 및 최종 파일명 예약
     await prepare_music_request(request_id)
     partial = None
@@ -608,7 +631,171 @@ def analysis_fields(integrated_result):
     }
 
 
-def analyze_reserved_music(request_id: str, from_import: bool = False):
+# 등록만 직렬화한다. 확인 대기나 사용자의 미리듣기 동안에는 잠금을 유지하지 않는다.
+registration_lock = threading.Lock()
+
+
+def review_target(rid, statuses):
+    validate_delete_id(rid, "request_")
+    requests = load_requests()
+    target = get_target_request(requests,rid)
+    if target['status'] not in statuses or target['song_id'] is not None:
+        raise HTTPException(409, "이미 처리했거나 상태가 변경된 신청입니다.")
+    path = get_reserved_audio(target,requests,load_songs())[2]
+    if path.exists() and (not path.is_file() or path.stat().st_nlink != 1):
+        raise HTTPException(409, "예약 파일의 연결 상태를 확인하세요.")
+    return target,path
+
+
+def review_existing(target, path, review, selected, method):
+    # 호출자는 데이터 잠금을 보유한다. 재사용 또는 취소에만 예약 파일 정리를 허용한다.
+    rid = target['request_id']
+    current,verified = review_target(rid,('fingerprinting','awaiting_confirmation'))
+    if current != target or verified != path:
+        raise HTTPException(409, "예약 정보가 바뀌었습니다.")
+    review.check_file(path)
+    with database_manager.transaction(DB_PATH,immediate=False) as db:
+        automatic = db.execute("SELECT auto_process FROM requests WHERE request_id=?", (rid,)).fetchone()[0]
+    playlist_id = default_playlist_id() if selected and automatic else None
+    sid = selected['song_id'] if selected else None
+    if selected:
+        song = find_registered_song(sid)
+        existing = get_playable_audio_path(song)
+        if (not song['analysis']['analyzed'] or existing.samefile(path)
+                or duplicate_review.audio.file_sha256(existing) != selected['sha']):
+            raise HTTPException(409, "기존 음원이 변경되었습니다. 다시 비교하세요.")
+    done = dict(target,status='registered' if selected else 'cancelled',song_id=sid,
+                completed_at=datetime.now().isoformat(timespec='seconds'),reserved_song_id=None,audio_filename=None)
+    added = False
+
+    def finish(db):
+        nonlocal added
+        if selected:
+            duplicate_review.link(db,target['source_url'],sid,method)
+            if playlist_id and not db.execute("SELECT 1 FROM playlist_songs WHERE playlist_id=? AND song_id=?",
+                                               (playlist_id,sid)).fetchone():
+                playlist_manager.add_song_in_transaction(db,playlist_id,sid)
+                sync_playback_membership(db,playlist_id)
+                added = True
+        if method != 'exact_file':
+            review.log(db,rid,'same' if selected else 'cancel',sid)
+        save_request(done,target,db)
+        db.execute("UPDATE requests SET processing_error=NULL WHERE request_id=?", (rid,))
+    commit_deletion(finish,[path] if review.signature else [])
+    return dict(request_id=rid,status=done['status'],song_id=sid,reused=bool(selected),added=added)
+
+
+def analyze_reserved_music(request_id: str, from_import: bool = False, *, revision=None):
+    with database_manager.transaction(DB_PATH,immediate=False) as db:
+        enabled = duplicate_review.enabled(db)
+    if not enabled:
+        return analyze_verified_music(request_id,from_import)
+    with registration_lock:
+        with data_lock:
+            guard_auto_request(request_id,check_source=True)
+            allowed = ('awaiting_confirmation',) if revision else (('importing',) if from_import else ('received','waiting_audio'))
+            target,path = review_target(request_id,allowed)
+            if not path.is_file():
+                raise HTTPException(404, "예약 음원을 찾지 못했습니다.")
+            checking = dict(target,status='fingerprinting')
+            save_request(checking,target)
+        try:
+            review = duplicate_review.inspect(DB_PATH,AUDIO_DIR,path)
+            exact = [c for c in review.choices if c['kind']=='identical_file']
+            if revision is not None and revision != review.revision:
+                raise HTTPException(409, "비교 결과가 변경되었습니다. 다시 확인하세요.")
+            with data_lock:
+                if not revision and len(exact)==1:
+                    return review_existing(checking,path,review,exact[0],'exact_file')
+                if not revision and (review.issues or review.choices):
+                    waiting = dict(checking,status='awaiting_confirmation')
+                    with database_manager.transaction(DB_PATH) as db:
+                        save_request(waiting,checking,db)
+                        db.execute("UPDATE requests SET processing_error=NULL WHERE request_id=?", (request_id,))
+                    return dict(request_id=request_id,status='awaiting_confirmation',processing=False)
+            return analyze_verified_music(request_id,from_import,review=review,separate=bool(revision))
+        except Exception:
+            # 재검사 중 실패해도 사용자가 다시 판단할 수 있도록 예약 음원을 보존한다.
+            with data_lock,database_manager.transaction(DB_PATH) as db:
+                db.execute("""UPDATE requests SET status=? WHERE request_id=? AND status IN
+                           ('fingerprinting','analyzing','waiting_audio')""",
+                           ('awaiting_confirmation' if revision else 'waiting_audio',request_id))
+            raise
+
+
+class ReviewChoice(BaseModel):
+    decision: Literal['same','different','cancel']
+    candidate_song_id: str | None = Field(default=None,max_length=80)
+    revision: str = Field(pattern=r'^[0-9a-f]{64}$')
+
+
+def inspect_pending(rid):
+    with data_lock:
+        guard_auto_request(rid)
+        target,path = review_target(rid,('awaiting_confirmation',))
+    result = duplicate_review.inspect(DB_PATH,AUDIO_DIR,path)
+    with data_lock:
+        if review_target(rid,('awaiting_confirmation',)) != (target,path):
+            raise HTTPException(409, "다른 기기에서 처리한 신청입니다.")
+    return target,path,result
+
+
+@app.get('/api/requests/{request_id}/review')
+def get_review(request_id: str, response: Response):
+    response.headers['Cache-Control']='no-store'
+    target,_,review = inspect_pending(request_id)
+    return review.detail(target)
+
+
+@app.get('/api/requests/{request_id}/preview')
+def preview_request(request_id: str):
+    with data_lock:
+        _,path = review_target(request_id,('awaiting_confirmation',))
+        if not path.is_file():
+            raise HTTPException(404,"예약 음원이 없습니다.")
+        return FileResponse(path=path,media_type="audio/mpeg",headers={"Cache-Control":"no-store"})
+
+
+def register_separately(rid,revision):
+    token=auto_worker_request.set(rid)
+    try:
+        analyze_reserved_music(rid,revision=revision)
+    except Exception:
+        with data_lock,database_manager.transaction(DB_PATH) as db:
+            db.execute("""UPDATE requests SET status='awaiting_confirmation',processing_error=?
+                          WHERE request_id=? AND status IN ('fingerprinting','analyzing','waiting_audio','awaiting_confirmation')""",
+                       ('비교 결과가 변경되었거나 등록에 실패했습니다. 다시 확인하세요.',rid))
+    finally:
+        with data_lock:
+            active_auto_requests.discard(rid)
+        auto_worker_request.reset(token)
+
+
+@app.post('/api/requests/{request_id}/review')
+def resolve_review(request_id: str, choice: ReviewChoice, background_tasks: BackgroundTasks):
+    target,path,review = inspect_pending(request_id)
+    if choice.revision != review.revision:
+        raise HTTPException(409,"비교 대상이 변경되었습니다. 다시 열어 주세요.")
+    with data_lock:
+        guard_auto_request(request_id)
+        if review_target(request_id,('awaiting_confirmation',)) != (target,path):
+            raise HTTPException(409,"신청 정보가 변경되었습니다.")
+        if choice.decision == 'cancel':
+            return review_existing(target,path,review,None,'cancel')
+        if not review.signature:
+            raise HTTPException(409,"예약 음원이 없습니다. 취소 후 다시 신청하세요.")
+        if choice.decision == 'same':
+            selected = next((c for c in review.choices if c['song_id']==choice.candidate_song_id),None)
+            if not selected:
+                raise HTTPException(409,"표시된 후보 중에서 선택하세요.")
+            return review_existing(target,path,review,selected,'confirmed')
+        # 긴 AI 분석을 기다리지 않고 화면과 다른 신청을 계속 사용할 수 있다.
+        active_auto_requests.add(request_id)
+        background_tasks.add_task(register_separately,request_id,choice.revision)
+        return dict(request_id=request_id,status='queued',processing=True)
+
+
+def analyze_verified_music(request_id, from_import, *, review=None, separate=False):
     # 동기 분석은 FastAPI의 작업 스레드에서 실행하여 다른 API의 응답을 유지
     # 요청 데이터와 음원 데이터 읽기
     with data_lock:
@@ -633,7 +820,7 @@ def analyze_reserved_music(request_id: str, from_import: bool = False):
             )
 
         # 허용된 요청 상태인지 확인
-        allowed_statuses = ("importing",) if from_import else ("received", "waiting_audio")
+        allowed_statuses = ("fingerprinting",) if review else (("importing",) if from_import else ("received", "waiting_audio"))
         if target_request.get("status") not in allowed_statuses:
             raise HTTPException(
                 status_code=409,
@@ -660,6 +847,8 @@ def analyze_reserved_music(request_id: str, from_import: bool = False):
 
         analysis_result = integrated_result["librosa"]
         fields = analysis_fields(integrated_result)
+        if review:
+            review.check_file(original_path)
 
     except Exception as error:
         # 분석 실패 시 요청 상태를 대기 상태로 복구
@@ -727,6 +916,8 @@ def analyze_reserved_music(request_id: str, from_import: bool = False):
                     # 등록 완료 시점에도 기존 영상의 중복 수록 여부를 재확인함
                     ensure_not_on_playlist(playlist_id, source_key(new_song['source_url']), db)
                 data_repository.insert_song(db, new_song)
+                if review:
+                    review.register(db,new_song,request_id,separate)
                 save_request(target_request, expected, db)
                 if automatic:
                     playlist_manager.add_song_in_transaction(db, playlist_id, song_id)
@@ -859,8 +1050,8 @@ async def delete_music_request(request_id: str):
             raise HTTPException(status_code=409, detail="분석 중인 요청은 삭제할 수 없습니다.")
         if target.get("status") == "registered" or target.get("song_id") is not None:
             raise HTTPException(status_code=409, detail="등록된 요청은 곡 삭제 API를 이용하세요.")
-        if target.get("status") not in ("received", "waiting_audio"):
-            raise HTTPException(status_code=409, detail="현재 상태에서는 요청을 삭제할 수 없습니다.")
+        if target.get("status") not in ("received", "waiting_audio", "cancelled"):
+            raise HTTPException(status_code=409, detail="확인 대기 중인 요청은 중복 확인 창에서 취소하세요.")
 
         validate_delete_counters([request_id], [])
         songs_data = load_songs()
@@ -1102,12 +1293,21 @@ def default_playlist_id():
     return playlist_manager.get_or_create_default_playlist(db_path=DB_PATH)['id']
 
 
+def source_song_ids(db, key):
+    if key is None:
+        return set()
+    matches = {row[0] for row in db.execute("SELECT song_id,source_url FROM songs") if source_key(row[1])==key}
+    if key[0]=='youtube' and duplicate_review.enabled(db):
+        matches.update(row[0] for row in db.execute("SELECT song_id FROM song_sources WHERE video_id=?",(key[1],)))
+    return matches
+
+
 def ensure_not_on_playlist(playlist_id, key, db):
     if key is None:
         return
-    for row in db.execute("""SELECT s.source_url FROM playlist_songs p JOIN songs s ON s.song_id = p.song_id
-                            WHERE p.playlist_id = ?""", (playlist_id,)):
-        if source_key(row['source_url']) == key:
+    ids = source_song_ids(db,key)
+    for row in db.execute("SELECT song_id FROM playlist_songs WHERE playlist_id=?", (playlist_id,)):
+        if row[0] in ids:
             raise HTTPException(status_code=409, detail="이미 플레이리스트에 수록된 음원입니다.")
 
 
@@ -1126,7 +1326,7 @@ def guard_auto_request(request_id, *, check_source=False):
             key = source_key(target['source_url'])
             rows = db.execute("SELECT request_id,source_url,status FROM requests WHERE auto_process = 1 AND status != 'registered'")
             if any(row['request_id'] != request_id and source_key(row['source_url']) == key and
-                   (row['request_id'] in active_auto_requests or row['status'] in ('importing', 'analyzing')) for row in rows):
+                   (row['request_id'] in active_auto_requests or row['status'] in ('importing', 'analyzing', 'fingerprinting', 'awaiting_confirmation')) for row in rows):
                 raise HTTPException(status_code=409, detail="동일 음원이 자동 처리 중입니다.")
 
 
@@ -1157,10 +1357,15 @@ def submit_auto_request(title, artist, source_url, background_tasks):
         playlist_id = default_playlist_id()
         with database_manager.transaction(DB_PATH, immediate=False) as db:
             ensure_not_on_playlist(playlist_id, key, db)
-            pending = [dict(row) for row in db.execute("SELECT * FROM requests WHERE status != 'registered' ORDER BY rowid")
+            pending = [dict(row) for row in db.execute("SELECT * FROM requests WHERE status NOT IN ('registered','cancelled') ORDER BY rowid")
                        if source_key(row['source_url']) == key]
-            candidates = [song for song in load_songs(db)['songs'] if source_key(song['source_url']) == key]
-        if any(row['request_id'] in active_auto_requests or row['status'] in ('importing', 'analyzing') for row in pending):
+            ids = source_song_ids(db,key)
+            if len(ids)>1:
+                raise HTTPException(409,"동일 출처에 여러 곡이 연결되어 있어 확인이 필요합니다.")
+            candidates = [song for song in load_songs(db)['songs'] if song['id'] in ids]
+        if any(row['status']=='awaiting_confirmation' for row in pending):
+            raise HTTPException(409,"중복 확인 대기 중입니다. 더보기에서 신청 현황을 열어 주세요.")
+        if any(row['request_id'] in active_auto_requests or row['status'] in ('importing', 'analyzing', 'fingerprinting') for row in pending):
             raise HTTPException(status_code=409, detail="이미 다운로드 또는 분석 중인 음원입니다.")
         automatic = [row for row in pending if row['auto_process']]
         if len(automatic) > 1:
@@ -1231,11 +1436,16 @@ def pending_auto_requests():
     # 기존 수동 신청은 현재 플레이리스트의 처리 목록에 포함하지 않음
     with database_manager.transaction(DB_PATH, immediate=False) as db:
         rows = db.execute("""SELECT request_id,title,artist,source_url,status,requested_at,processing_error
-                             FROM requests WHERE auto_process = 1 AND status != 'registered' ORDER BY rowid""").fetchall()
+                             FROM requests WHERE (auto_process = 1 AND status NOT IN ('registered','cancelled'))
+                             OR status IN ('awaiting_confirmation','fingerprinting') ORDER BY rowid""").fetchall()
     result = []
     for row in rows:
         item = dict(row)
-        if row['request_id'] in active_auto_requests or row['status'] in ('importing','analyzing'):
+        if row['status']=='awaiting_confirmation':
+            state = 'queued' if row['request_id'] in active_auto_requests else 'awaiting_confirmation'
+        elif row['status']=='fingerprinting':
+            state = 'fingerprinting'
+        elif row['request_id'] in active_auto_requests or row['status'] in ('importing','analyzing'):
             state = 'analyzing' if row['status'] == 'analyzing' else 'downloading' if row['status'] == 'importing' else 'queued'
         else:
             state = 'failed'

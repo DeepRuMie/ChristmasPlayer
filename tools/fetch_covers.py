@@ -11,7 +11,7 @@ def fetch_registered_covers(project_dir, db_path, song_id=None):
     # DB를 읽기 전용으로 열고 음원·분석·ID 카운터를 수정하지 않음
     path = Path(db_path).resolve()
     with closing(sqlite3.connect(path.as_uri() + '?mode=ro', uri=True)) as db:
-        if db.execute('PRAGMA user_version').fetchone()[0] != database_manager.SCHEMA_VERSION:
+        if db.execute('PRAGMA user_version').fetchone()[0] not in database_manager.SUPPORTED_VERSIONS:
             raise RuntimeError('지원하는 DB 스키마 버전이 아닙니다.')
         rows = db.execute('SELECT song_id, source_url FROM songs ORDER BY rowid').fetchall()
     if song_id is not None:
