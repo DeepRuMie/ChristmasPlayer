@@ -106,15 +106,19 @@ def installed(db):
     return bool(tables)
 
 
-def backup_before_install(path):
+def backup_before_install(path, *, cancellation=False):
     # SQLite 백업 API로 WAL까지 포함한 일관된 복사본을 만들고 무결성을 대조한다.
     path = Path(path).resolve(strict=True)
     project = path.parent.parent
     folder = project.parent / (project.name + '_playlist_backups')
+    if cancellation:
+        folder = project / 'logs' / 'DEV07_03E_backups'
+        if folder.parent.is_symlink():
+            raise RuntimeError('백업 경로를 확인해 주세요.')
     if folder.is_symlink():
         raise HTTPException(409, '백업 폴더 연결을 확인해 주세요.')
-    folder.mkdir(exist_ok=True)
-    dest = Path(tempfile.mkdtemp(prefix='before_import_', dir=folder)) / 'christmas.db'
+    folder.mkdir(parents=True, exist_ok=True)
+    dest = Path(tempfile.mkdtemp(prefix='before_cancel_' if cancellation else 'before_import_', dir=folder)) / 'christmas.db'
     with closing(sqlite3.connect(path.as_uri() + '?mode=ro', uri=True)) as src, closing(sqlite3.connect(dest)) as copy:
         src.execute('BEGIN')
         src.backup(copy)
@@ -131,10 +135,43 @@ def backup_before_install(path):
     return dest
 
 
+def cancel_failures(db, key=None, pos=None):
+    # 실제로 실패한 목록 행만 처리한다. 대기 중인 신청과 정상 보관곡은 건드리지 않는다.
+    scope = "state='failed' AND song_id IS NULL"
+    args = ()
+    if key is not None:
+        scope += ' AND list_id=? AND position=?'
+        args = (key, pos)
+    rows = db.execute(f"""SELECT list_id,position,request_id,error FROM saved_playlist_entries
+                          WHERE {scope}""", args).fetchall()
+    for list_id, position, rid, message in rows:
+        if rid:
+            req = db.execute("""SELECT status,auto_process,song_id,processing_error
+                                FROM requests WHERE request_id=?""", (rid,)).fetchone()
+            if req:
+                status, automatic, sid, diagnostic = req
+                if automatic or sid or status not in ('received','waiting_audio','failed','cancelled'):
+                    continue
+                message = visible_failure(diagnostic, message)
+                db.execute("""UPDATE requests SET status='cancelled',
+                              completed_at=COALESCE(completed_at,CURRENT_TIMESTAMP)
+                              WHERE request_id=? AND status!='cancelled'""", (rid,))
+        # 목록에 사유를 보존해 신청 기록이 분리되어도 표시한다.
+        db.execute("""UPDATE saved_playlist_entries SET state='cancelled',error=?
+                      WHERE list_id=? AND position=? AND state='failed'""",
+                   (message or '처리 실패',list_id,position))
+
+
 def recover(db):
-    # 중단된 요청만 재시도 가능하게 만든다. 재시작만으로 다운로드하지 않는다.
+    # 변경 전 별도 연결로 커밋된 원본을 백업한다. 백업에 실패하면 취소도 진행하지 않는다.
     if not installed(db):
         return
+    if db.execute("""SELECT 1 FROM saved_playlist_entries e LEFT JOIN requests r
+            ON r.request_id=e.request_id WHERE e.state='failed' AND e.song_id IS NULL AND
+            (r.request_id IS NULL OR (r.auto_process=0 AND r.song_id IS NULL AND
+            r.status IN ('received','waiting_audio','failed','cancelled'))) LIMIT 1""").fetchone():
+        path = db.execute('PRAGMA database_list').fetchone()[2]
+        backup_before_install(path, cancellation=True)
     db.execute("""UPDATE requests SET status='waiting_audio'
         WHERE auto_process=0 AND status IN ('importing','analyzing') AND request_id IN
         (SELECT request_id FROM saved_playlist_entries WHERE request_id IS NOT NULL)""")
@@ -142,6 +179,7 @@ def recover(db):
         WHERE request_id IN (SELECT request_id FROM requests WHERE status='awaiting_confirmation')""")
     db.execute("""UPDATE saved_playlist_entries SET state='failed',error='작업 중 서버가 종료되었습니다.'
         WHERE state='working'""")
+    cancel_failures(db)
 
 
 def request_changed(db, target, previous):
@@ -313,7 +351,7 @@ class SavedPlaylists:
                 return None
             if any(r['request_id'] != rid and (r['status'] != 'received' or r['request_id'] in p.active_auto_requests)
                    for r in pending):
-                raise HTTPException(409,'같은 영상의 신청이 이미 있습니다. 처리 후 재시도하세요.')
+                raise HTTPException(409,'같은 영상의 신청이 이미 있습니다.')
         # 자동 대기열 추가는 사용하지 않는다. 대기열을 바꾸지 않는 요청으로 분석까지 진행한다.
         record = None if rid else p.new_request_record(row['title'],row['artist'],
                                                        'https://music.youtube.com/watch?v='+vid)
@@ -331,6 +369,7 @@ class SavedPlaylists:
         with dm.transaction(self.player.DB_PATH) as db:
             db.execute("""UPDATE saved_playlist_entries SET state='failed',error=?
                 WHERE list_id=? AND position=? AND state='working'""", (message,key,pos))
+            cancel_failures(db, key, pos)
 
     async def run(self, key):
         p = self.player
@@ -367,6 +406,7 @@ class SavedPlaylists:
             count(DISTINCT e.song_id) AS ready,
             count(CASE WHEN e.state IN ('working','queued') THEN 1 END) AS pending,
             count(CASE WHEN e.state='review' AND e.request_id IS NOT NULL THEN 1 END) AS review,
+            count(CASE WHEN e.state='cancelled' THEN 1 END) AS cancelled,
             count(CASE WHEN e.state='failed' OR (e.state IN ('new','reused') AND e.song_id IS NULL)
                 OR (e.state='review' AND e.request_id IS NULL) THEN 1 END) AS failed
             FROM saved_playlists l LEFT JOIN saved_playlist_entries e ON e.list_id=l.id
@@ -450,7 +490,7 @@ class SavedPlaylists:
         for row in rows:
             item = dict(row)
             diagnostic = item.pop('diagnostic')
-            if item['state'] == 'failed':
+            if item['state'] in ('failed','cancelled'):
                 item['error'] = visible_failure(diagnostic, item['error'])
             sid = item['song_id']
             if sid:
@@ -479,24 +519,21 @@ class SavedPlaylists:
                 self.pausing = True
             return {'id': key}
 
-    def resume(self, key: str, background_tasks: BackgroundTasks, retry: bool = False):
+    def resume(self, key: str, background_tasks: BackgroundTasks):
         with self.player.data_lock:
             if self.active:
                 raise HTTPException(409, '실행 중인 목록 처리가 끝난 뒤 다시 시도하세요.')
             with dm.transaction(self.player.DB_PATH) as db:
                 self._require(db,key)
-                if retry:
-                    db.execute("""UPDATE saved_playlist_entries SET state='queued',error=NULL WHERE list_id=?
-                        AND (state='failed' OR (state IN ('reused','new') AND song_id IS NULL)
-                        OR (state='review' AND request_id IS NULL))""", (key,))
                 if not db.execute("SELECT 1 FROM saved_playlist_entries WHERE list_id=? AND state='queued'",
                                   (key,)).fetchone():
                     raise HTTPException(409, '다시 처리할 곡이 없습니다.')
             self._start(key, background_tasks)
         return {'id': key}
 
-    def retry(self, key: str, background_tasks: BackgroundTasks):
-        return self.resume(key, background_tasks, retry=True)
+    def retry(self, key: str):
+        # 구형 화면에서 들어온 요청도 취소된 곡을 다시 등록하지 않는다.
+        raise HTTPException(410, '실패한 곡은 자동 취소됩니다. 신청 현황을 새로고침해 주세요.')
 
     def append(self, key: str):
         # 이 동작은 사용자가 별도로 요청할 때만 실행한다. 재생 중인 곡과 기존 대기곡은 유지한다.

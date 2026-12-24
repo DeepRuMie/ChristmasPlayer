@@ -463,7 +463,7 @@ function installPlaylistStatus(view, body) {
                         const pending=item.pending||0, review=item.review||0;
                         const progress=(item.total-pending-review)+'/'+item.total;
                         const label=item.active?'가져오는 중 '+progress:pending?'일시정지 '+progress:
-                            review?'중복 확인 '+review:item.failed?'실패 '+item.failed:item.ready+'곡';
+                            review?'중복 확인 '+review:item.failed?'확인 필요 '+item.failed:item.ready+'곡'+(item.cancelled?' · 취소 '+item.cancelled:'');
                         row.append(create('span','',item.name),create('span','',label+'  ›'));
                         fragment.append(row);
                     }
@@ -553,7 +553,7 @@ function installPlaylistStatus(view, body) {
         }
         function draw(data) {
             const labels = {queued:'대기', working:'처리 중', new:'신규', reused:'보관곡', review:'중복 확인',
-                failed:'실패', cancelled:'취소', duplicate:'중복 제외'};
+                failed:'확인 필요', cancelled:'취소', duplicate:'중복 제외'};
             const phases = {importing:'다운로드',fingerprinting:'지문 검사',analyzing:'분석 중'};
             const tally = {};
             const oldScroll = rows.scrollTop;
@@ -565,7 +565,7 @@ function installPlaylistStatus(view, body) {
                 const song=create('div','list-track');
                 song.append(create('div','list-name',item.title),create('div','list-artist',item.error||item.artist));
                 const text=item.state==='working' ? phases[item.phase]||labels.working : labels[item.state];
-                let status=create('span',item.state==='failed'?'list-issue':'list-time',text);
+                let status=create('span',(item.state==='failed'||item.state==='cancelled')?'list-issue':'list-time',text);
                 if (item.state==='review' && view.songReview) {
                     status=button('중복 확인','list-link',async()=>{
                         await view.refreshPanel();
@@ -593,7 +593,6 @@ function installPlaylistStatus(view, body) {
             } else if (tally.queued) {
                 actions.append(button('이어서 가져오기','list-save',()=>action('resume')));
             } else {
-                if (tally.failed) actions.append(button('실패한 곡 재시도','list-soft',()=>action('retry')));
                 if (ready && !tally.review && !tally.working) {
                     actions.append(button('목록 합치기','list-soft merge-open',chooseTarget),
                         button('다음 트랙에 추가','list-save',()=>action('append')));

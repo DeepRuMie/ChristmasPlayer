@@ -155,6 +155,7 @@ class SavedPlaylistTests(unittest.TestCase):
         problem = main.AudioDownloadError('yt-dlp 다운로드 실패 HTTP Error 429 SECRET')
         with patch.object(main, 'download_mp3', side_effect=problem):
             path, rows = self.add(self.choice([9],[1]))
+        self.assertEqual(rows[0]['state'], 'cancelled')
         self.assertEqual(rows[0]['error'], '요청 제한(429) (HTTP 502)')
         self.assertNotIn('SECRET', str(self.rows("SELECT processing_error FROM requests")))
 
@@ -164,15 +165,37 @@ class SavedPlaylistTests(unittest.TestCase):
         self.assertIsNone(lists.failure_summary(500, None))
         self.assertEqual(lists.visible_failure('SECRET', '기타'), '기타')
 
-    def test_failure_and_retry_only_failed(self):
-        path,rows = self.add(self.choice([9,1],[1,2]))
-        self.assertEqual([r['state'] for r in rows],['failed','reused'])
-        self.samples[9]='c'
-        self.api('POST',path+'/retry')
+    def test_failure_auto_cancel_and_continue(self):
+        path,rows = self.add(self.choice([9,1,3],[1,2,3]))
+        self.assertEqual([r['state'] for r in rows],['cancelled','reused','new'])
+        self.assertEqual(rows[0]['phase'],'cancelled')
+        self.api('POST',path+'/retry',None,410)
+        self.api('POST',path+'/resume',None,409)
+        self.assertEqual(self.downloads,[9,3])
+        self.assertEqual(self.before,self.queue())
+        self.assertEqual(self.api('GET',BASE)[0]['cancelled'],1)
+
+    def test_existing_failures_backed_up_once(self):
+        path, rows = self.add(self.choice([9,1],[1,2]))
+        with dm.transaction(self.db) as db:
+            db.execute("UPDATE requests SET status='waiting_audio',processing_error=? WHERE request_id=?",
+                       ('영상 이용 불가 (HTTP 502)',rows[0]['request_id']))
+            db.execute("UPDATE saved_playlist_entries SET state='failed',error='다운로드 또는 분석 실패' WHERE position=1")
+        with patch.object(lists,'backup_before_install',side_effect=OSError('백업 실패')):
+            with self.assertRaises(OSError), dm.transaction(self.db) as db:
+                lists.recover(db)
+        self.assertEqual(self.rows("SELECT state FROM saved_playlist_entries WHERE position=1"),[('failed',)])
+        for _ in range(2):
+            with dm.transaction(self.db) as db:
+                lists.recover(db)
+        files=list((self.root/'logs'/'DEV07_03E_backups').glob('*/christmas.db'))
+        self.assertEqual(len(files),1)
+        with closing(sqlite3.connect(files[0])) as backup:
+            self.assertEqual(backup.execute("SELECT state FROM saved_playlist_entries WHERE position=1").fetchone(),('failed',))
         after=self.api('GET',path)['items']
-        self.assertEqual([r['state'] for r in after],['new','reused'],after)
-        self.assertEqual(rows[0]['request_id'],after[0]['request_id'])
-        self.assertEqual(self.downloads,[9,9])
+        self.assertEqual([r['state'] for r in after],['cancelled','reused'])
+        self.assertEqual(after[0]['phase'],'cancelled')
+        self.assertEqual(after[0]['error'],'영상 이용 불가 (HTTP 502)')
         self.assertEqual(self.before,self.queue())
 
     def test_paused_restart_and_multiple_lists(self):
