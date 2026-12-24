@@ -3,6 +3,7 @@
 // 기존 곡 추가 폼은 그대로 두고, 같은 창 안에서 목록 조회 화면만 전환한다.
 function installPlaylistPreview(view, body) {
     const modal = $('modal'), title = $('modalTitle');
+    const button = playlistButton, request = playlistRequest;
     view.removeAddTabs?.();
     const tabs = create('div', 'add-mode-tabs');
     tabs.setAttribute('role', 'tablist');
@@ -76,8 +77,6 @@ function installPlaylistPreview(view, body) {
         songPanel.hidden = tab !== songTab;
         listPanel.hidden = tab !== listTab;
         modal.classList.toggle('playlist-mode', tab === listTab);
-        if (tab===songTab) clearTimeout(timer);
-        else if (currentId && !shelf.hidden) showDetail(currentId);
         title.textContent = tab.textContent;
         modal.scrollTop = 0;
     }
@@ -93,189 +92,20 @@ function installPlaylistPreview(view, body) {
         next.focus();
     };
 
-    const button = (text, cls, action) => {
-        const control = create('button', cls, text);
-        control.type = 'button';
-        control.onclick = action;
-        return control;
-    };
-    const library = button('저장 목록 ›', 'list-link', showLibrary);
-    const heading = create('div', 'list-line');
-    heading.append(label, library);
-    const editor = create('div');
-    editor.append(heading, form, hint, message, output);
-    const shelf = create('div', 'saved-shelf');
-    shelf.hidden = true;
-    listPanel.append(editor, shelf);
-    let timer = 0, page = 0, currentId = null, saving = false;
-    select(songTab);
-    const base = '/api/saved-playlists';
 
-    async function request(path, body) {
-        const controller = new AbortController();
-        const limit = setTimeout(() => controller.abort(), 30000);
-        try {
-            const response = await fetch(base+path, {
-                credentials:'same-origin', cache:'no-store', signal:controller.signal,
-                method:body ? 'POST':'GET',
-                headers:body ? {'Content-Type':'application/json'} : {},
-                body:body ? JSON.stringify(body):undefined
-            });
-            const data = await response.json().catch(()=>null);
-            if (!response.ok || !data) {
-                if (response.status===404 && data?.detail==='Not Found') {
-                    throw new Error('목록 저장 API가 없습니다. 서버를 재시작해 주세요.');
-                }
-                throw new Error(typeof data?.detail==='string' ? data.detail:'목록 요청을 처리할 수 없습니다.');
-            }
-            return data;
-        } catch (error) {
-            if (error instanceof TypeError || controller.signal.aborted) {
-                throw new Error('서버 응답을 받지 못했습니다. 저장 목록에서 처리 상태를 확인해 주세요.');
-            }
-            throw error;
-        } finally { clearTimeout(limit); }
+    let saving = false;
+    function openStatus(id, notice) {
+        if (!listPanel.isConnected || !modal.open) return;
+        removeTabs();
+        view.openPanel('requests');
+        if (id) view.playlistStatus?.showDetail(id,notice);
+        $('modalClose').focus({preventScroll:true});
     }
-    function resetShelf(id = null) {
-        clearTimeout(timer);
-        currentId = id;
-        page++;
-        shelf.replaceChildren();
-        modal.scrollTop = 0;
-    }
-    function showEditor() {
-        resetShelf();
-        editor.hidden = false;
-        shelf.hidden = true;
-    }
-    function openShelf(id) {
-        cancel();
-        resetShelf(id);
-        editor.hidden = true;
-        shelf.hidden = false;
-        const header = create('div', 'list-line');
-        header.append(id ? button('‹ 저장 목록','list-link',showLibrary) : create('strong','','저장 목록'),
-            button('목록 조회로','list-link',showEditor));
-        const alert = create('div','list-message');
-        alert.setAttribute('role','status');
-        alert.textContent = '불러오는 중…';
-        const pane = create('div');
-        shelf.append(header,alert,pane);
-        return {ticket:page,alert,pane};
-    }
-    async function showLibrary() {
-        if (saving) return;
-        const {ticket,alert,pane} = openShelf(null);
-        try {
-            const lists = await request('');
-            if (page!==ticket) return;
-            alert.textContent = lists.length ? '' : '아직 저장한 목록이 없습니다.';
-            pane.className = 'saved-catalog';
-            for (const item of lists) {
-                const row = button('', 'saved-row', ()=>showDetail(item.id));
-                row.append(create('span','',item.name),create('span','',
-                    (item.active?'가져오는 중 · ':'')+item.ready+'곡  ›'));
-                pane.append(row);
-            }
-        } catch (error) { alert.textContent = error.message; }
-    }
-    function showDetail(id) {
-        const {ticket,alert,pane} = openShelf(id);
-        const header = create('div','list-summary');
-        const name = create('h4'), counts = create('div');
-        header.append(name,counts);
-        const bar = create('progress','saved-progress');
-        bar.setAttribute('aria-label','처리 진행률');
-        const rows = create('ol','list-songs');
-        rows.tabIndex = 0;
-        const actions = create('div','saved-actions');
-        const info = create('div','list-hint');
-        pane.append(header,bar,rows,actions,info);
-        let writing=false, last='', notice='';
-        async function action(path) {
-            if (writing || ticket!==page) return;
-            writing=true;
-            clearTimeout(timer);
-            actions.querySelectorAll('button').forEach(b=>b.disabled=true);
-            try {
-                const result = await request('/'+id+'/'+path,{});
-                if (path==='append') {
-                    notice = result.added ? '다음 트랙에 '+result.added+'곡을 추가했습니다.' : '추가할 수 있는 새 곡이 없습니다.';
-                    view.scheduleStatusRefresh?.(true,0);
-                }
-            } catch (error) { notice=error.message; }
-            finally { writing=false;last='';update(); }
-        }
-        function draw(data) {
-            const labels = {queued:'대기', working:'처리 중', new:'신규', reused:'보관곡', review:'중복 확인',
-                failed:'실패', cancelled:'취소', duplicate:'중복 제외'};
-            const phases = {importing:'다운로드',fingerprinting:'지문 검사',analyzing:'분석 중'};
-            const tally = {};
-            const oldScroll = rows.scrollTop;
-            const focused = document.activeElement?.dataset?.review;
-            const fragment = document.createDocumentFragment();
-            for (const item of data.items) {
-                tally[item.state]=(tally[item.state]||0)+1;
-                const row=create('li','list-entry');
-                const song=create('div','list-track');
-                song.append(create('div','list-name',item.title),create('div','list-artist',item.error||item.artist));
-                const text=item.state==='working' ? phases[item.phase]||labels.working : labels[item.state];
-                let status=create('span',item.state==='failed'?'list-issue':'list-time',text);
-                if (item.state==='review' && view.songReview) {
-                    status=button('중복 확인','list-link',async()=>{
-                        await view.refreshPanel();
-                        if (page===ticket) view.songReview.open(item);
-                    });
-                    status.dataset.review=item.request_id;
-                }
-                row.append(create('span','list-number',String(item.position)),song,status);
-                fragment.append(row);
-            }
-            rows.replaceChildren(fragment);
-            rows.scrollTop=oldScroll;
-            if (focused) Array.from(rows.querySelectorAll('[data-review]')).find(b=>b.dataset.review===focused)?.focus({preventScroll:true});
-            const total=data.items.length, ready=(tally.reused||0)+(tally.new||0);
-            const done=total-(tally.queued||0)-(tally.working||0)-(tally.review||0);
-            bar.max=total;bar.value=done;
-            name.textContent=data.name;
-            counts.textContent=[(data.active?'처리 중 ':tally.queued?'일시정지 ':'')+done+'/'+total,
-                ...['reused','new','review','failed','duplicate','cancelled'].filter(k=>tally[k]).map(k=>labels[k]+' '+tally[k])].join(' · ');
-            actions.replaceChildren();
-            if (data.active) {
-                const pause=button(data.pausing?'정지 예약됨':'일시정지','list-soft',()=>action('pause'));
-                pause.disabled=data.pausing;
-                actions.append(pause);
-            } else if (tally.queued) {
-                actions.append(button('이어서 가져오기','list-save',()=>action('resume')));
-            } else {
-                if (tally.failed) actions.append(button('실패한 곡 재시도','list-soft',()=>action('retry')));
-                if (ready && !tally.review && !tally.working) {
-                    actions.append(button('다음 트랙에 추가','list-save',()=>action('append')));
-                }
-            }
-            info.textContent=data.active ? '창을 닫아도 계속 처리합니다. 일시정지는 현재 곡 처리 후 적용됩니다.'
-                : tally.review ? '중복 확인을 눌러 같은 녹음인지 확인해 주세요.'
-                : tally.queued ? '남은 곡은 이어서 가져올 수 있습니다.'
-                : ready+'곡 저장됨 · 다음 트랙에는 직접 추가할 때만 반영됩니다.';
-        }
-        async function update() {
-            if (page!==ticket || !modal.open || listPanel.hidden || writing) return;
-            clearTimeout(timer);
-            try {
-                const data=await request('/'+id);
-                if (page!==ticket || writing || listPanel.hidden) return;
-                alert.textContent=notice;
-                const stamp=JSON.stringify(data);
-                if (stamp!==last) { draw(data); last=stamp; }
-                if (data.active || data.items.some(item=>['review','working'].includes(item.state))) {
-                    timer=setTimeout(update,2500);
-                }
-            } catch (error) {
-                if (page===ticket) {alert.textContent=error.message;timer=setTimeout(update,8000);}
-            }
-        }
-        update();
-    }
+    const library = button('신청 현황 ›','list-link',()=>openStatus());
+    const heading = create('div','list-line');
+    heading.append(label,library);
+    listPanel.append(heading,form,hint,message,output);
+    select(songTab);
 
     function render(data) {
         if (!Array.isArray(data?.items) || data.count !== data.items.length ||
@@ -297,7 +127,14 @@ function installPlaylistPreview(view, body) {
         const all = button('전체 해제','list-link list-all',toggleAll);
         tools.append(exclude,all);
         heading.append(create('span','',info.filter(Boolean).join(' · ')),tools);
-        summary.append(name,heading);
+        const targetLine = create('div','list-target-line');
+        const targets = Array.isArray(data.targets) ? data.targets : [];
+        const target = playlistTarget(targets,'새 목록');
+        target.hidden = !targets.length;
+        targetLine.append(name,target);
+        const destination = create('div','list-target-note');
+        destination.setAttribute('role','status');
+        summary.append(targetLine,destination,heading);
         output.append(summary);
         hint.hidden=true;
         message.textContent=data.partial?'일부 곡이 누락되었을 수 있습니다. 불러온 항목만 저장됩니다.'
@@ -334,12 +171,15 @@ function installPlaylistPreview(view, body) {
         function sync() {
             const {known,count,duplicates}=counts();
             exclude.textContent=excluded.size?'제외 취소':'보관곡 제외';
-            exclude.title=excluded.size?'이번에 제외한 보관곡만 다시 선택합니다.':'보관곡으로 확인된 곡을 새 목록에서만 제외합니다.';
+            exclude.title=excluded.size?'이번에 제외한 보관곡만 다시 선택합니다.':'이번에 추가할 곡에서만 보관곡을 제외합니다.';
             exclude.disabled=saving||(!known&&!excluded.size);
             all.textContent=chosen.size===selectable.length?'전체 해제':'전체 선택';
             all.disabled=saving||!selectable.length;
-            save.disabled=saving||!count||!name.value.trim()||!data.token;
-            save.textContent=saving?'저장 중…':count+'곡 새 목록에 저장';
+            target.disabled=saving;
+            name.readOnly=!!target.value;
+            name.title=target.value?'가져올 원본 목록':'목록 이름 수정';
+            save.disabled=saving||!count||(!target.value&&!name.value.trim())||!data.token;
+            save.textContent=saving?'저장 중…':count+(target.value?'곡 합치기':'곡 새 목록에 저장');
             // 동일 영상이 여러 번 수록된 경우에도 저장 버튼과 같은 단위로 센다.
             const removed=excluded.size&&!known
                 ? new Set(knownItems.filter(item=>excluded.has(item.position)).map(item=>item.video_id)).size : 0;
@@ -409,20 +249,22 @@ function installPlaylistPreview(view, body) {
         async function submitSelection() {
             if (saving || save.disabled) return;
             const body={token:data.token,name:name.value.trim(),positions:[...chosen]};
-            if (!body.positions.length || !body.name) return;
+            const id=target.value;
+            if (!body.positions.length || (!id && !body.name)) return;
+            if (id) delete body.name;
             saving=true;
             name.disabled=input.disabled=submit.disabled=library.disabled=more.disabled=true;
             rows.querySelectorAll('.list-check:enabled').forEach(c=>{c.dataset.writing='1';c.disabled=true;});
             sync();
             try {
-                const result=await request('',body);
+                const result=await request(id?'/'+id+'/import':'',body);
                 view.scheduleStatusRefresh?.(true);
                 if (!listPanel.isConnected || !modal.open) return;
                 input.value='';
                 output.replaceChildren();
                 hint.hidden=false;
                 message.textContent='';
-                showDetail(result.id);
+                openStatus(result.id,id?playlistReceipt(result,false):'');
             } catch (error) {
                 message.textContent=error.message;
             } finally {
@@ -432,6 +274,10 @@ function installPlaylistPreview(view, body) {
                 sync();
             }
         }
+        target.onchange=()=>{
+            destination.textContent=target.value?'「'+target.selectedOptions[0].text+'」 끝에 중복을 빼고 추가합니다.':'';
+            sync();
+        };
         name.oninput=sync;
         if (!data.token) message.textContent='새 저장 API가 반영되지 않았습니다. 서버를 재시작해 주세요.';
         footer.append(report,save);
@@ -496,8 +342,6 @@ function installPlaylistPreview(view, body) {
     };
     // 다른 창에 추가 탭이 남거나, 닫힌 뒤 도착한 응답이 다시 표시되지 않도록 정리한다.
     function removeTabs() {
-        clearTimeout(timer);
-        page++;
         cancel();
         modal.removeEventListener('close', removeTabs);
         modal.classList.remove('playlist-mode');
@@ -509,4 +353,279 @@ function installPlaylistPreview(view, body) {
     }
     view.removeAddTabs = removeTabs;
     modal.addEventListener('close', removeTabs);
+}
+
+function playlistButton(text, cls, action) {
+    const control = create('button', cls, text);
+    control.type = 'button';
+    control.onclick = action;
+    return control;
+}
+async function playlistRequest(path, body) {
+    const base = '/api/saved-playlists';
+    const controller = new AbortController();
+    const limit = setTimeout(() => controller.abort(), 30000);
+    try {
+        const response = await fetch(base+path, {
+            credentials:'same-origin', cache:'no-store', signal:controller.signal,
+            method:body ? 'POST':'GET',
+            headers:body ? {'Content-Type':'application/json'} : {},
+            body:body ? JSON.stringify(body):undefined
+        });
+        const data = await response.json().catch(()=>null);
+        if (!response.ok || !data) {
+            if (response.status===404 && data?.detail==='Not Found') {
+                throw new Error('목록 저장 API가 없습니다. 서버를 재시작해 주세요.');
+            }
+            throw new Error(typeof data?.detail==='string' ? data.detail:'목록 요청을 처리할 수 없습니다.');
+        }
+        return data;
+    } catch (error) {
+        if (error instanceof TypeError || controller.signal.aborted) {
+            throw new Error('서버 응답을 받지 못했습니다. 신청 현황에서 처리 상태를 확인해 주세요.');
+        }
+        throw error;
+    } finally { clearTimeout(limit); }
+}
+
+function playlistTarget(lists, prompt) {
+    const select = create('select','list-destination');
+    select.setAttribute('aria-label','저장할 플레이리스트');
+    select.append(new Option(prompt,''));
+    for (const item of lists) {
+        const blocked = !!(item.active || item.pending || item.review);
+        const option = new Option(item.name+(blocked?' (미완료)':''),item.id);
+        option.disabled = blocked;
+        select.append(option);
+    }
+    return select;
+}
+
+function playlistReceipt(result, saved) {
+    const parts = [saved ? result.added+'곡 추가' : result.added+'곡 접수'];
+    if (result.skipped) parts.push('중복 '+result.skipped+'곡 제외');
+    if (result.unresolved) parts.push('미등록 '+result.unresolved+'곡 제외');
+    return parts.join(' · ');
+}
+
+
+// 신청 현황은 목록 가져오기와 기존 한 곡 신청을 한 창에서 관리한다.
+function installPlaylistStatus(view, body) {
+    if (view.playlistStatus?.shelf.isConnected) return view.playlistStatus.singles;
+    view.playlistStatus?.dispose();
+    const modal=$('modal'), button=playlistButton, request=playlistRequest;
+    const shelf=create('section','list-preview saved-shelf');
+    const individual=create('section','list-individual');
+    const singles=create('div');
+    individual.append(create('h4','','곡 신청'),singles);
+    body.replaceChildren(shelf,individual);
+    modal.classList.add('playlist-mode','request-mode');
+    let timer=0,page=0;
+    function dispose() {
+        clearTimeout(timer);
+        page++;
+        modal.removeEventListener('close',dispose);
+        modal.classList.remove('playlist-mode','request-mode');
+        view.playlistStatus=null;
+    }
+    function openShelf(detail) {
+        clearTimeout(timer);
+        page++;
+        modal.scrollTop=0;
+        individual.hidden=detail;
+        const header=create('div','list-line');
+        header.append(detail ? button('‹ 전체 보기','list-link',showLibrary) : create('strong','','저장 목록'));
+        const alert=create('div','list-message');
+        alert.setAttribute('role','status');
+        alert.textContent='불러오는 중…';
+        const pane=create('div');
+        shelf.replaceChildren(header,alert,pane);
+        return {ticket:page,alert,pane};
+    }
+    function showLibrary() {
+        const {ticket,alert,pane}=openShelf(false);
+        pane.className='saved-catalog';
+        let last='';
+        async function update() {
+            if(page!==ticket || !shelf.isConnected || !modal.open) return;
+            try {
+                const lists=await request('');
+                if(page!==ticket) return;
+                alert.textContent=lists.length?'':'저장한 목록이 없습니다.';
+                const stamp=JSON.stringify(lists);
+                if(stamp!==last){
+                    const focused=document.activeElement?.dataset?.listId;
+                    const scroll=pane.scrollTop;
+                    const fragment=document.createDocumentFragment();
+                    for(const item of lists.sort((a,b)=>Number(b.active)-Number(a.active))) {
+                        const row=button('','saved-row',()=>showDetail(item.id));
+                        row.dataset.listId=item.id;
+                        const pending=item.pending||0, review=item.review||0;
+                        const progress=(item.total-pending-review)+'/'+item.total;
+                        const label=item.active?'가져오는 중 '+progress:pending?'일시정지 '+progress:
+                            review?'중복 확인 '+review:item.failed?'실패 '+item.failed:item.ready+'곡';
+                        row.append(create('span','',item.name),create('span','',label+'  ›'));
+                        fragment.append(row);
+                    }
+                    pane.replaceChildren(fragment);
+                    pane.scrollTop=scroll;
+                    if(focused)Array.from(pane.children).find(el=>el.dataset.listId===focused)?.focus({preventScroll:true});
+                    last=stamp;
+                }
+                if(lists.some(item=>item.active||item.review||item.pending))timer=setTimeout(update,3000);
+            } catch(error) {
+                if(page===ticket){alert.textContent=error.message;timer=setTimeout(update,8000);}
+            }
+        }
+        // 처음 여는 순간에는 아직 대화상자를 표시하기 전일 수 있다.
+        queueMicrotask(update);
+    }
+    function showDetail(id, message = '') {
+        const {ticket,alert,pane} = openShelf(true);
+        const header = create('div','list-summary');
+        const name = create('h4'), counts = create('div');
+        header.append(name,counts);
+        const bar = create('progress','saved-progress');
+        bar.setAttribute('aria-label','처리 진행률');
+        const rows = create('ol','list-songs');
+        rows.tabIndex = 0;
+        const actions = create('div','saved-actions');
+        const info = create('div','list-hint');
+        pane.append(header,bar,rows,actions,info);
+        let writing=false, last='', notice=message;
+        async function chooseTarget() {
+            if(writing || page!==ticket)return;
+            writing=true;
+            clearTimeout(timer);
+            actions.replaceChildren();
+            alert.textContent='저장 목록을 불러오는 중…';
+            const back=button('취소','list-soft',()=>{
+                if(page!==ticket)return;
+                writing=false;last='';notice='';update();
+            });
+            try {
+                const lists=(await request('')).filter(item=>item.id!==id);
+                if(page!==ticket)return;
+                if(!lists.some(item=>!item.active&&!item.pending&&!item.review)) {
+                    notice=lists.length?'합칠 목록의 가져오기와 중복 확인을 먼저 마쳐 주세요.':'합칠 다른 저장 목록이 없습니다.';
+                    writing=false;last='';update();return;
+                }
+                alert.textContent='';
+                const target=playlistTarget(lists,'합칠 목록 선택');
+                const apply=button('합치기','list-save',async()=>{
+                    if(page!==ticket||apply.disabled||!target.value)return;
+                    target.disabled=back.disabled=apply.disabled=true;
+                    try {
+                        const result=await request('/'+id+'/merge',{target_id:target.value});
+                        if(page===ticket)showDetail(result.id,playlistReceipt(result,true));
+                    } catch(error) {
+                        if(page===ticket){
+                            alert.textContent=error.message;
+                            target.disabled=back.disabled=apply.disabled=false;
+                        }
+                    }
+                });
+                apply.disabled=true;
+                target.onchange=()=>{
+                    apply.disabled=!target.value;
+                    info.textContent=target.value?'「'+target.selectedOptions[0].text+'」 끝에 추가합니다. 원본은 유지합니다.':'저장된 곡만 합칩니다. 중복과 미등록 곡은 제외됩니다.';
+                };
+                target.onchange();
+                actions.append(target,back,apply);
+                target.focus({preventScroll:true});
+            } catch(error) {
+                if(page===ticket){notice=error.message;writing=false;last='';update();}
+            }
+        }
+        async function action(path) {
+            if (writing || ticket!==page) return;
+            writing=true;
+            clearTimeout(timer);
+            actions.querySelectorAll('button').forEach(b=>b.disabled=true);
+            try {
+                const result = await request('/'+id+'/'+path,{});
+                if (path==='append') {
+                    notice = result.added ? '다음 트랙에 '+result.added+'곡을 추가했습니다.' : '추가할 수 있는 새 곡이 없습니다.';
+                    view.scheduleStatusRefresh?.(true,0);
+                }
+            } catch (error) { notice=error.message; }
+            finally { writing=false;last='';update(); }
+        }
+        function draw(data) {
+            const labels = {queued:'대기', working:'처리 중', new:'신규', reused:'보관곡', review:'중복 확인',
+                failed:'실패', cancelled:'취소', duplicate:'중복 제외'};
+            const phases = {importing:'다운로드',fingerprinting:'지문 검사',analyzing:'분석 중'};
+            const tally = {};
+            const oldScroll = rows.scrollTop;
+            const focused = document.activeElement?.dataset?.review;
+            const fragment = document.createDocumentFragment();
+            for (const item of data.items) {
+                tally[item.state]=(tally[item.state]||0)+1;
+                const row=create('li','list-entry');
+                const song=create('div','list-track');
+                song.append(create('div','list-name',item.title),create('div','list-artist',item.error||item.artist));
+                const text=item.state==='working' ? phases[item.phase]||labels.working : labels[item.state];
+                let status=create('span',item.state==='failed'?'list-issue':'list-time',text);
+                if (item.state==='review' && view.songReview) {
+                    status=button('중복 확인','list-link',async()=>{
+                        await view.refreshPanel();
+                        if (page===ticket) view.songReview.open(item);
+                    });
+                    status.dataset.review=item.request_id;
+                }
+                row.append(create('span','list-number',String(item.position)),song,status);
+                fragment.append(row);
+            }
+            rows.replaceChildren(fragment);
+            rows.scrollTop=oldScroll;
+            if (focused) Array.from(rows.querySelectorAll('[data-review]')).find(b=>b.dataset.review===focused)?.focus({preventScroll:true});
+            const total=data.items.length, ready=(tally.reused||0)+(tally.new||0);
+            const done=total-(tally.queued||0)-(tally.working||0)-(tally.review||0);
+            bar.max=total;bar.value=done;
+            name.textContent=data.name;
+            counts.textContent=[(data.active?'처리 중 ':tally.queued?'일시정지 ':'')+done+'/'+total,
+                ...['reused','new','review','failed','duplicate','cancelled'].filter(k=>tally[k]).map(k=>labels[k]+' '+tally[k])].join(' · ');
+            actions.replaceChildren();
+            if (data.active) {
+                const pause=button(data.pausing?'정지 예약됨':'일시정지','list-soft',()=>action('pause'));
+                pause.disabled=data.pausing;
+                actions.append(pause);
+            } else if (tally.queued) {
+                actions.append(button('이어서 가져오기','list-save',()=>action('resume')));
+            } else {
+                if (tally.failed) actions.append(button('실패한 곡 재시도','list-soft',()=>action('retry')));
+                if (ready && !tally.review && !tally.working) {
+                    actions.append(button('목록 합치기','list-soft merge-open',chooseTarget),
+                        button('다음 트랙에 추가','list-save',()=>action('append')));
+                }
+            }
+            info.textContent=data.active ? '창을 닫아도 계속 처리합니다. 일시정지는 현재 곡 처리 후 적용됩니다.'
+                : tally.review ? '중복 확인을 눌러 같은 녹음인지 확인해 주세요.'
+                : tally.queued ? '남은 곡은 이어서 가져올 수 있습니다.'
+                : ready+'곡 저장됨 · 다음 트랙에는 직접 추가할 때만 반영됩니다.';
+        }
+        async function update() {
+            if (page!==ticket || !modal.open || !shelf.isConnected || writing) return;
+            clearTimeout(timer);
+            try {
+                const data=await request('/'+id);
+                if (page!==ticket || writing || !shelf.isConnected || !modal.open) return;
+                alert.textContent=notice;
+                const stamp=JSON.stringify(data);
+                if (stamp!==last) { draw(data); last=stamp; }
+                if (data.active || data.items.some(item=>['review','working'].includes(item.state))) {
+                    timer=setTimeout(update,2500);
+                }
+            } catch (error) {
+                if (page===ticket) {alert.textContent=error.message;timer=setTimeout(update,8000);}
+            }
+        }
+        update();
+    }
+
+
+    view.playlistStatus={shelf,singles,dispose,showDetail};
+    modal.addEventListener('close',dispose);
+    showLibrary();
+    return singles;
 }

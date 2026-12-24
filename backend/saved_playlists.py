@@ -40,10 +40,17 @@ _TABLES = {
 }
 
 
-class Selection(BaseModel):
+class ImportSelection(BaseModel):
     token: str = Field(pattern=r'^[a-f0-9]{32}$')
-    name: str = Field(min_length=1, max_length=200)
     positions: list[StrictInt] = Field(min_length=1, max_length=10000)
+
+
+class Selection(ImportSelection):
+    name: str = Field(min_length=1, max_length=200)
+
+
+class MergeTarget(BaseModel):
+    target_id: str = Field(pattern=r'^[a-f0-9]{32}$')
 
 
 def installed(db):
@@ -114,21 +121,30 @@ class SavedPlaylists:
         self.previews = OrderedDict()
         self.preview_lock = threading.Lock()
 
+    def _sources(self, db):
+        # 여러 영상이 같은 보관곡으로 확정된 경우도 한 번에 확인한다.
+        mapped = defaultdict(set)
+        if duplicate_review.enabled(db):
+            for vid, sid in db.execute('SELECT video_id,song_id FROM song_sources'):
+                mapped[vid].add(sid)
+            for sid, url in db.execute('SELECT song_id,source_url FROM songs WHERE source_url IS NOT NULL'):
+                key = self.player.source_key(url)
+                if key and key[0] == 'youtube':
+                    mapped[key[1]].add(sid)
+        return mapped
+
     def preview(self, data):
         # 출처만 일괄 조회한다. 곡마다 파일을 해독하거나 보관곡 지문을 다시 생성하지 않는다.
-        mapped = defaultdict(set)
+        mapped = {}
+        targets = []
         path = Path(self.player.DB_PATH)
         if path.is_file():
             with closing(sqlite3.connect(path.resolve().as_uri()+'?mode=rw', uri=True)) as db:
                 db.execute('PRAGMA query_only=ON')
                 db.execute('BEGIN')
-                if duplicate_review.enabled(db):
-                    for vid, sid in db.execute('SELECT video_id,song_id FROM song_sources'):
-                        mapped[vid].add(sid)
-                    for sid, url in db.execute('SELECT song_id,source_url FROM songs WHERE source_url IS NOT NULL'):
-                        key = self.player.source_key(url)
-                        if key and key[0] == 'youtube':
-                            mapped[key[1]].add(sid)
+                db.row_factory = sqlite3.Row
+                mapped = self._sources(db)
+                targets = self._catalog(db)
         for row in data['items']:
             row['known_source'] = len(mapped.get(row['video_id'], ())) == 1
         # 클라이언트는 원본 위치만 제출한다. 주소와 제목을 임의로 바꿔 전송할 수 없다.
@@ -137,7 +153,7 @@ class SavedPlaylists:
             self.previews[token] = (time.monotonic(), data['playlist_id'], data['items'])
             while len(self.previews) > 16:
                 self.previews.popitem(last=False)
-        return dict(data, token=token)
+        return dict(data, token=token, targets=targets)
 
     def selected(self, selection):
         with self.preview_lock:
@@ -299,15 +315,87 @@ class SavedPlaylists:
             raise HTTPException(404, '저장 목록을 찾을 수 없습니다.')
         return dict(row)
 
+    def _catalog(self, db):
+        if not installed(db):
+            return []
+        rows = db.execute("""SELECT l.id,l.name,count(e.position) AS total,
+            count(DISTINCT e.song_id) AS ready,
+            count(CASE WHEN e.state IN ('working','queued') THEN 1 END) AS pending,
+            count(CASE WHEN e.state='review' AND e.request_id IS NOT NULL THEN 1 END) AS review,
+            count(CASE WHEN e.state='failed' OR (e.state IN ('new','reused') AND e.song_id IS NULL)
+                OR (e.state='review' AND e.request_id IS NULL) THEN 1 END) AS failed
+            FROM saved_playlists l LEFT JOIN saved_playlist_entries e ON e.list_id=l.id
+            GROUP BY l.id ORDER BY l.rowid DESC""")
+        return [dict(r,active=(self.active==r['id'])) for r in rows]
+
     def index(self, response: Response):
         response.headers['Cache-Control'] = 'no-store'
         with dm.transaction(self.player.DB_PATH, immediate=False) as db:
-            if not installed(db):
-                return []
-            rows = db.execute("""SELECT l.id,l.name,count(e.position) AS total,
-                count(DISTINCT e.song_id) AS ready FROM saved_playlists l
-                LEFT JOIN saved_playlist_entries e ON e.list_id=l.id GROUP BY l.id ORDER BY l.rowid DESC""")
-            return [dict(r,active=(self.active==r['id'])) for r in rows]
+            return self._catalog(db)
+
+    def _settled(self, db, key):
+        self._require(db, key)
+        rows = list(self._items(db, key))
+        if self.active == key or any(r['state'] in ('working','queued','review') for r in rows):
+            raise HTTPException(409, '해당 목록의 가져오기와 중복 확인을 먼저 마쳐 주세요.')
+        return rows
+
+    def _extend(self, db, key, items, *, from_saved):
+        # 기존 행과 원본 번호는 그대로 유지한다. 추가분은 마지막 번호 뒤부터 원본 순서로 배치한다.
+        rows = self._settled(db, key)
+        last = rows[-1]['position'] if rows else 0
+        videos = {row['video_id']:row['song_id'] for row in rows}
+        songs = {sid for sid in videos.values() if sid}
+        links = {} if from_saved else self._sources(db)
+        batch = []
+        skipped = unresolved = 0
+        for item in items:
+            vid = item['video_id']
+            if from_saved:
+                sid = item['song_id']
+                if not sid:
+                    unresolved += 1
+                    continue
+            else:
+                ids = links.get(vid, ())
+                sid = next(iter(ids)) if len(ids)==1 else None
+            if vid in videos and not videos[vid]:
+                # 실패 및 취소 기록이 있는 기존 행은 임의로 덮어쓰거나 재신청하지 않는다.
+                unresolved += 1
+                continue
+            if vid in videos or sid in songs:
+                skipped += 1
+                continue
+            last += 1
+            videos[vid] = sid
+            if sid:
+                songs.add(sid)
+            # 저장 목록 간 복사는 신청을 복제하지 않는다. 외부 곡은 기존 등록 경로로 검증한다.
+            batch.append((key, last, vid, item['title'][:200], item['artist'][:200],
+                          sid if from_saved else None, 'reused' if from_saved else 'queued'))
+        db.executemany("""INSERT INTO saved_playlist_entries
+            (list_id,position,video_id,title,artist,song_id,state) VALUES (?,?,?,?,?,?,?)""", batch)
+        return dict(id=key, added=len(batch), skipped=skipped, unresolved=unresolved)
+
+    def import_selection(self, key: str, selection: ImportSelection, background_tasks: BackgroundTasks):
+        with self.player.data_lock:
+            if self.active:
+                raise HTTPException(409, '다른 목록을 처리 중입니다. 신청 현황에서 확인해 주세요.')
+            _, items = self.selected(selection)
+            with dm.transaction(self.player.DB_PATH) as db:
+                if not duplicate_review.enabled(db):
+                    raise HTTPException(409, '지문이 준비된 DB 버전 6에서만 일괄 등록할 수 있습니다.')
+                result = self._extend(db, key, items, from_saved=False)
+            if result['added']:
+                self._start(key, background_tasks)
+            return result
+
+    def merge(self, key: str, target: MergeTarget):
+        if key == target.target_id:
+            raise HTTPException(422, '다른 저장 목록을 선택해 주세요.')
+        with self.player.data_lock, dm.transaction(self.player.DB_PATH) as db:
+            source = self._settled(db, key)
+            return self._extend(db, target.target_id, source, from_saved=True)
 
     def _items(self, db, key):
         rows = db.execute("""SELECT e.*,r.status AS phase,s.title AS local_title,s.artist AS local_artist
@@ -405,4 +493,6 @@ def install(app, player):
     app.post(base+'/{key}/resume')(manager.resume)
     app.post(base+'/{key}/retry')(manager.retry)
     app.post(base+'/{key}/append')(manager.append)
+    app.post(base+'/{key}/import')(manager.import_selection)
+    app.post(base+'/{key}/merge')(manager.merge)
     return manager

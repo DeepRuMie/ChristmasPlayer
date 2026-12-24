@@ -184,3 +184,76 @@ class SavedPlaylistTests(unittest.TestCase):
         self.assertEqual([r['position'] for r in rows],[1,121])
         self.assertEqual(self.downloads,[121])
         self.assertEqual(self.queue(),self.before)
+
+    def test_external_merge_keeps_order_and_prior_rows(self):
+        path, original = self.add(self.choice([9,1],[2]))
+        choice = self.choice([1,3,3],[3,2,1])
+        choice.pop('name')
+        result = self.api('POST',path+'/import',choice)
+        self.assertEqual((result['added'],result['skipped']),(1,1))
+        updated = self.api('GET',path)
+        self.assertEqual(updated['name'],'겨울')
+        self.assertEqual(updated['items'][:1],original)
+        self.assertEqual([r['position'] for r in updated['items']],[2,3])
+        self.assertEqual(self.api('POST',path+'/import',choice)['added'],0)
+        self.assertEqual(self.downloads,[3])
+        self.assertEqual(len(self.api('GET',BASE)),1)
+        self.assertEqual(self.queue(),self.before)
+        self.assertEqual(self.preview([1])['targets'][0]['ready'],2)
+
+    def test_saved_merge_does_not_copy_requests_or_remove_source(self):
+        source,rows = self.add(self.choice([3,1,9],[1,2,3]))
+        dest,old = self.add(self.choice([1],[1],'캐럴'))
+        target = dict(target_id=dest.split('/')[-1])
+        state = [self.rows('SELECT * FROM '+n) for n in ('requests','songs','audio_analysis','audio_fingerprints')]
+        self.downloads.clear()
+        result = self.api('POST',source+'/merge',target)
+        self.assertEqual((result['added'],result['skipped'],result['unresolved']),(1,1,1))
+        self.assertEqual(self.api('GET',source)['items'],rows)
+        entries = self.api('GET',dest)['items']
+        self.assertEqual(entries[:1],old)
+        self.assertEqual(entries[1]['song_id'],rows[0]['song_id'])
+        self.assertIsNone(entries[1]['request_id'])
+        self.assertEqual(self.api('POST',source+'/merge',target)['added'],0)
+        self.assertEqual(self.downloads,[])
+        self.assertEqual(state,[self.rows('SELECT * FROM '+n) for n in ('requests','songs','audio_analysis','audio_fingerprints')])
+        self.assertEqual(self.queue(),self.before)
+        self.assertEqual(self.rows('PRAGMA foreign_key_check'),[])
+        self.assertEqual(self.rows('PRAGMA integrity_check'),[('ok',)])
+        self.assertEqual(self.rows('PRAGMA user_version'),[(6,)])
+
+    def test_invalid_merge_and_pending_decision_cannot_change_target(self):
+        path,rows = self.add(self.choice([1],[1]))
+        waiting,_ = self.add(self.choice([2],[1],'확인 대기'))
+        target = dict(target_id=path.split('/')[-1])
+        self.api('POST',path+'/merge',target,422)
+        self.api('POST',path+'/merge',dict(target_id='d'*32),404)
+        self.api('POST',waiting+'/merge',target,409)
+        self.api('POST',path+'/merge',dict(target_id=waiting.split('/')[-1]),409)
+        self.api('POST',path+'/import',dict(token='f'*32,positions=[1]),409)
+        self.api('POST',path+'/import',self.choice([1,None],[2]),422)
+        self.api('POST',waiting+'/import',self.choice([1],[1]),409)
+        self.assertEqual(self.api('GET',path)['items'],rows)
+        self.assertEqual(self.api('GET',BASE)[0]['review'],1)
+        self.assertEqual(self.queue(),self.before)
+
+    def test_same_song_other_video_and_paused_target(self):
+        path,rows = self.add(self.choice([1],[1]))
+        with dm.transaction(self.db) as db:
+            db.execute("""INSERT INTO song_sources (video_id,song_id,source_url,method)
+                VALUES ('00000000006','song_0001','https://youtu.be/00000000006','confirmed')""")
+        self.assertEqual(self.api('POST',path+'/import',self.choice([6],[1]))['added'],0)
+        tasks = BackgroundTasks()
+        try:
+            saved = main.saved_lists.save(lists.Selection(**self.choice([3],[1],'미완료')),tasks)
+            other = BASE+'/'+saved['id']
+            self.api('POST',path+'/import',self.choice([1],[1]),409)
+            self.api('POST',other+'/pause')
+        finally:
+            asyncio.run(tasks())
+        self.assertEqual(self.api('GET',BASE)[0]['pending'],1)
+        self.api('POST',other+'/import',self.choice([1],[1]),409)
+        self.api('POST',path+'/merge',dict(target_id=saved['id']),409)
+        self.assertEqual(self.downloads,[])
+        self.assertEqual(self.api('GET',path)['items'],rows)
+        self.assertEqual(self.queue(),self.before)

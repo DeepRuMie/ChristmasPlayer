@@ -1742,7 +1742,14 @@ class ChristmasPlayerServerView extends ChristmasPlayerPreview {
         finally{this.panelWriteBusy=false;this.updateEditorJob(id);this.readAnalysisJob(id);this.scheduleStatusRefresh()}
     }
     renderPanel(){
-        const body=$("modalBody"),state=this.state();
+        const state=this.state();
+        let body=$("modalBody");
+        // 곡 신청을 다시 그릴 때 저장 목록의 진행 화면과 스크롤은 유지한다.
+        if(this.panel==='requests' && typeof installPlaylistStatus==='function'){
+            body=installPlaylistStatus(this,body);
+        }else{
+            this.playlistStatus?.dispose();
+        }
         if(this.panel==='edit'){$('restoreAllBtn')?.remove();this.renderSongEditor(body);return}
         // 전체 복원은 보관곡 창에만 표시하고 다른 팝업의 헤더는 유지한다.
         if(this.panel!=='archive')$('restoreAllBtn')?.remove();

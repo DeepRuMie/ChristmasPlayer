@@ -121,3 +121,37 @@
     .list-output .list-songs{max-height:max(5em,calc(85dvh - 362px))}
     .list-footer{padding-top:.48em}
 }
+/* 목록 이름과 저장 대상을 구분하고, 긴 이름은 선택 후 아래에 전부 표시한다. */
+.list-target-line{display:flex;align-items:center;gap:.6em}
+.list-summary .list-target-line{font-size:1em}
+.list-target-line .list-name-input{flex:1}
+.list-target-line .list-name-input:read-only{color:#c6d5ca;border-color:transparent}
+.list-destination{font:inherit;font-size:.9em;min-width:0;max-width:46%;background:#193127;color:var(--gold);padding:.38em .55em;border:1px solid #d7bf882f;border-radius:.55em;text-overflow:ellipsis}
+.list-target-note:not(:empty){margin-top:.34em;line-height:1.45}
+.list-target-note:empty{display:none}
+.saved-actions .list-destination{flex:1;min-height:2.9em;max-width:100%}
+.request-mode .saved-shelf{padding:0}
+.request-mode .saved-shelf>.list-line{font-weight:500}
+.request-mode .saved-catalog{margin-top:.6em;max-height:36dvh}
+.request-mode .saved-row{gap:1em}
+.request-mode .saved-row span+span{font-size:.86em;white-space:nowrap}
+.request-mode .saved-row:focus-visible,.request-mode .saved-row:hover{color:var(--gold)}
+.request-mode .list-individual{border-top:1px solid #ffffff24;margin-top:1.1em;padding-top:1em}
+.request-mode .list-individual h4{margin:0 0 .5em;font-size:1em}
+.request-mode .saved-shelf .list-summary{margin-top:.45em;padding:.85em 0}
+.request-mode .saved-actions{align-items:stretch}
+.request-mode .saved-actions button{font-size:.9em;padding:.72em .95em}
+@media(max-width:560px),(max-height:600px){
+    .request-mode .saved-actions .list-destination{flex:1 0 100%;width:100%}
+    .request-mode .saved-actions button{padding:.68em .52em}
+    .request-mode .saved-shelf .list-songs{max-height:33dvh}
+    .request-mode .list-individual{font-size:14px}
+    .list-destination{font-size:14px}
+}
+@media(max-height:520px) and (orientation:landscape){
+    .request-mode .saved-shelf .list-songs{max-height:24dvh}
+    .request-mode .saved-shelf .list-summary{padding:.35em 0}
+    .request-mode .saved-actions{margin-top:.43em}
+    .request-mode .saved-actions .list-destination{flex:1;min-width:8em}
+    .request-mode .list-hint{margin-top:.34em}
+}
