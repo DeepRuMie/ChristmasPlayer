@@ -141,6 +141,29 @@ class SavedPlaylistTests(unittest.TestCase):
         self.assertEqual(self.queue(),self.before)
         self.assertEqual(self.rows('SELECT COUNT(*) FROM audio_fingerprints'),[(2,)])
 
+    def test_legacy_failure_display(self):
+        path, rows = self.add(self.choice([9],[1]))
+        with dm.transaction(self.db) as db:
+            db.execute("UPDATE requests SET processing_error=? WHERE request_id=?",
+                       ('음원 처리 실패 (HTTP 502). 이전 기록', rows[0]['request_id']))
+        item = self.api('GET',path)['items'][0]
+        self.assertEqual(item['error'], '다운로드·변환 실패 (HTTP 502)')
+        self.assertNotIn('diagnostic', item)
+        self.assertEqual(self.rows("SELECT error FROM saved_playlist_entries"), [('다운로드 또는 분석 실패',)])
+
+    def test_safe_failure_display(self):
+        problem = main.AudioDownloadError('yt-dlp 다운로드 실패 HTTP Error 429 SECRET')
+        with patch.object(main, 'download_mp3', side_effect=problem):
+            path, rows = self.add(self.choice([9],[1]))
+        self.assertEqual(rows[0]['error'], '요청 제한(429) (HTTP 502)')
+        self.assertNotIn('SECRET', str(self.rows("SELECT processing_error FROM requests")))
+
+    def test_unknown_failure_display(self):
+        self.assertEqual(lists.failure_summary(502, 'SECRET'), lists._GENERIC)
+        self.assertEqual(lists.failure_summary(504, None), lists._TIMEOUT)
+        self.assertIsNone(lists.failure_summary(500, None))
+        self.assertEqual(lists.visible_failure('SECRET', '기타'), '기타')
+
     def test_failure_and_retry_only_failed(self):
         path,rows = self.add(self.choice([9,1],[1,2]))
         self.assertEqual([r['state'] for r in rows],['failed','reused'])

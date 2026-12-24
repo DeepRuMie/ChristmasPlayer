@@ -1430,10 +1430,14 @@ async def process_auto_request(request_id):
     except Exception as error:
         # 내부 경로와 외부 프로그램 출력은 사용자에게 노출하지 않음
         code = error.status_code if isinstance(error, HTTPException) else 500
+        # 자동 처리의 원인 예외에서 허용된 진단 문구만 추출한다.
+        summary = saved_playlists.failure_summary(code, error.__cause__)
+        if code == 422 and isinstance(error.__cause__, AudioImportError):
+            summary = saved_playlists._IMPORT
         with data_lock, database_manager.transaction(DB_PATH) as db:
             db.execute("""UPDATE requests SET status = CASE WHEN status IN ('importing','analyzing') THEN 'waiting_audio' ELSE status END,
                           processing_error = ? WHERE request_id = ? AND status != 'registered'""",
-                       (f'음원 처리 실패 (HTTP {code}). 동일 URL로 다시 신청하여 재시도할 수 있습니다.', request_id))
+                       (summary or f'음원 처리 실패 (HTTP {code}). 동일 URL로 다시 신청하여 재시도할 수 있습니다.', request_id))
     finally:
         with data_lock:
             active_auto_requests.discard(request_id)

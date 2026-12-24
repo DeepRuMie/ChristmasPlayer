@@ -16,6 +16,51 @@ from starlette.concurrency import run_in_threadpool
 from backend import database_manager as dm, data_repository, duplicate_review, playlist_manager
 
 
+# 외부 도구의 출력, 주소, 경로를 저장하거나 사용자에게 전달하지 않는다.
+_FAILURE_RULES = (
+    ('실행 파일을 찾을 수 없습니다', '변환 도구 없음'),
+    ('MP3 파일이 생성되지', 'MP3 미생성 또는 용량 초과'),
+    ('임시 파일 처리 실패', '도구 실행 또는 임시 파일 오류'),
+    ('http error 429', '요청 제한(429)'),
+    ('http error 403', '접근 거부(403)'),
+    ('private video', '비공개 영상'),
+    ('sign in to confirm', '인증 확인 필요'),
+    ('video unavailable', '영상 이용 불가'),
+    ('requested format is not available', '요청 형식 없음'),
+    ('postprocessing:', '후처리 오류'),
+    ('yt-dlp 다운로드 실패', '외부 도구 실행 오류'),
+)
+_GENERIC = '다운로드·변환 실패 (HTTP 502)'
+_TIMEOUT = '다운로드·변환 시간 초과 (HTTP 504)'
+_IMPORT = '음원 파일 검증 실패 (HTTP 422)'
+
+
+def failure_summary(code, cause):
+    if code == 504:
+        return _TIMEOUT
+    if code != 502:
+        return None
+    text = str(cause).lower()
+    for marker, label in _FAILURE_RULES:
+        if marker in text:
+            return f'{label} (HTTP 502)'
+    return _GENERIC
+
+
+def visible_failure(stored, fallback):
+    # 과거 공통 문구는 화면에서만 변환하고 DB 원문은 보존한다.
+    if not isinstance(stored, str) or fallback != '다운로드 또는 분석 실패':
+        return fallback
+    if stored.startswith('음원 처리 실패 (HTTP 502).'):
+        return _GENERIC
+    if stored.startswith('음원 처리 실패 (HTTP 504).'):
+        return _TIMEOUT
+    if stored in (_GENERIC, _TIMEOUT, _IMPORT) or any(
+            stored == f'{label} (HTTP 502)' for _, label in _FAILURE_RULES):
+        return stored
+    return fallback
+
+
 # 기존 버전 6 테이블을 변경하지 않고 처음 저장할 때만 별도 테이블을 만든다.
 _TABLES = {
     'saved_playlists': """CREATE TABLE saved_playlists (
@@ -398,12 +443,15 @@ class SavedPlaylists:
             return self._extend(db, target.target_id, source, from_saved=True)
 
     def _items(self, db, key):
-        rows = db.execute("""SELECT e.*,r.status AS phase,s.title AS local_title,s.artist AS local_artist
+        rows = db.execute("""SELECT e.*,r.status AS phase,r.processing_error AS diagnostic,s.title AS local_title,s.artist AS local_artist
             FROM saved_playlist_entries e LEFT JOIN requests r ON r.request_id=e.request_id
             LEFT JOIN songs s ON e.song_id=s.song_id WHERE e.list_id=? ORDER BY e.position""", (key,))
         seen = set()
         for row in rows:
             item = dict(row)
+            diagnostic = item.pop('diagnostic')
+            if item['state'] == 'failed':
+                item['error'] = visible_failure(diagnostic, item['error'])
             sid = item['song_id']
             if sid:
                 item['title'] = item.pop('local_title')
