@@ -1,0 +1,408 @@
+"""저장 목록은 재생 대기열과 분리한다. 항목별 처리와 원본 순서를 DB에 보존한다."""
+import logging
+import sqlite3
+import tempfile
+import threading
+import time
+import uuid
+from collections import OrderedDict, defaultdict
+from contextlib import closing
+from pathlib import Path
+
+from fastapi import BackgroundTasks, HTTPException, Response
+from pydantic import BaseModel, Field, StrictInt
+from starlette.concurrency import run_in_threadpool
+
+from backend import database_manager as dm, data_repository, duplicate_review, playlist_manager
+
+
+# 기존 버전 6 테이블을 변경하지 않고 처음 저장할 때만 별도 테이블을 만든다.
+_TABLES = {
+    'saved_playlists': """CREATE TABLE saved_playlists (
+        id TEXT PRIMARY KEY NOT NULL,
+        source_id TEXT NOT NULL,
+        name TEXT NOT NULL,
+        created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+    )""",
+    'saved_playlist_entries': """CREATE TABLE saved_playlist_entries (
+        list_id TEXT NOT NULL REFERENCES saved_playlists(id) ON DELETE CASCADE,
+        position INTEGER NOT NULL CHECK(position > 0),
+        video_id TEXT NOT NULL,
+        title TEXT NOT NULL,
+        artist TEXT NOT NULL,
+        request_id TEXT UNIQUE REFERENCES requests(request_id) ON DELETE SET NULL,
+        song_id TEXT REFERENCES songs(song_id) ON DELETE SET NULL,
+        state TEXT NOT NULL CHECK(state IN ('queued','working','review','new','reused','failed','cancelled')),
+        error TEXT,
+        PRIMARY KEY(list_id,position),
+        UNIQUE(list_id,video_id)
+    )""",
+}
+
+
+class Selection(BaseModel):
+    token: str = Field(pattern=r'^[a-f0-9]{32}$')
+    name: str = Field(min_length=1, max_length=200)
+    positions: list[StrictInt] = Field(min_length=1, max_length=10000)
+
+
+def installed(db):
+    tables = dict(db.execute("""SELECT name,sql FROM sqlite_master
+        WHERE name IN ('saved_playlists','saved_playlist_entries')"""))
+    if tables and tables != _TABLES:
+        raise HTTPException(409, '저장 목록 테이블이 일치하지 않아 작업을 중단했습니다.')
+    return bool(tables)
+
+
+def backup_before_install(path):
+    # SQLite 백업 API로 WAL까지 포함한 일관된 복사본을 만들고 무결성을 대조한다.
+    path = Path(path).resolve(strict=True)
+    project = path.parent.parent
+    folder = project.parent / (project.name + '_playlist_backups')
+    if folder.is_symlink():
+        raise HTTPException(409, '백업 폴더 연결을 확인해 주세요.')
+    folder.mkdir(exist_ok=True)
+    dest = Path(tempfile.mkdtemp(prefix='before_import_', dir=folder)) / 'christmas.db'
+    with closing(sqlite3.connect(path.as_uri() + '?mode=ro', uri=True)) as src, closing(sqlite3.connect(dest)) as copy:
+        src.execute('BEGIN')
+        src.backup(copy)
+        for db in (src, copy):
+            if (db.execute('PRAGMA user_version').fetchone()[0] != 6
+                    or db.execute('PRAGMA integrity_check').fetchall() != [('ok',)]
+                    or db.execute('PRAGMA foreign_key_check').fetchone() is not None):
+                raise HTTPException(409, '운영 DB 또는 백업 검증 실패로 저장하지 않았습니다.')
+        for table in ('songs','requests','audio_analysis','playlists','playlist_songs','playback_state',
+                      'playback_items','id_counters','song_sources','duplicate_decisions','audio_fingerprints'):
+            sql = 'SELECT count(*) FROM ' + table
+            if src.execute(sql).fetchone() != copy.execute(sql).fetchone():
+                raise HTTPException(409, 'DB 백업 건수가 일치하지 않습니다.')
+    return dest
+
+
+def recover(db):
+    # 중단된 요청만 재시도 가능하게 만든다. 재시작만으로 다운로드하지 않는다.
+    if not installed(db):
+        return
+    db.execute("""UPDATE requests SET status='waiting_audio'
+        WHERE auto_process=0 AND status IN ('importing','analyzing') AND request_id IN
+        (SELECT request_id FROM saved_playlist_entries WHERE request_id IS NOT NULL)""")
+    db.execute("""UPDATE saved_playlist_entries SET state='review',error=NULL
+        WHERE request_id IN (SELECT request_id FROM requests WHERE status='awaiting_confirmation')""")
+    db.execute("""UPDATE saved_playlist_entries SET state='failed',error='작업 중 서버가 종료되었습니다.'
+        WHERE state='working'""")
+
+
+def request_changed(db, target, previous):
+    # 사용자 중복 결정과 목록 반영을 등록 처리와 같은 트랜잭션에서 확정한다.
+    status = target['status']
+    if status not in ('registered', 'cancelled', 'awaiting_confirmation') or not installed(db):
+        return
+    sid = target.get('song_id')
+    if status == 'registered':
+        state = 'new' if previous.get('reserved_song_id') == sid else 'reused'
+    else:
+        state = 'review' if status == 'awaiting_confirmation' else 'cancelled'
+    db.execute("""UPDATE saved_playlist_entries SET state=?,song_id=?,error=NULL WHERE request_id=?""",
+               (state, sid, target['request_id']))
+
+
+class SavedPlaylists:
+    def __init__(self, player):
+        self.player = player
+        self.active = None
+        self.pausing = False
+        self.previews = OrderedDict()
+        self.preview_lock = threading.Lock()
+
+    def preview(self, data):
+        # 출처만 일괄 조회한다. 곡마다 파일을 해독하거나 보관곡 지문을 다시 생성하지 않는다.
+        mapped = defaultdict(set)
+        path = Path(self.player.DB_PATH)
+        if path.is_file():
+            with closing(sqlite3.connect(path.resolve().as_uri()+'?mode=rw', uri=True)) as db:
+                db.execute('PRAGMA query_only=ON')
+                db.execute('BEGIN')
+                if duplicate_review.enabled(db):
+                    for vid, sid in db.execute('SELECT video_id,song_id FROM song_sources'):
+                        mapped[vid].add(sid)
+                    for sid, url in db.execute('SELECT song_id,source_url FROM songs WHERE source_url IS NOT NULL'):
+                        key = self.player.source_key(url)
+                        if key and key[0] == 'youtube':
+                            mapped[key[1]].add(sid)
+        for row in data['items']:
+            row['known_source'] = len(mapped.get(row['video_id'], ())) == 1
+        # 클라이언트는 원본 위치만 제출한다. 주소와 제목을 임의로 바꿔 전송할 수 없다.
+        token = uuid.uuid4().hex
+        with self.preview_lock:
+            self.previews[token] = (time.monotonic(), data['playlist_id'], data['items'])
+            while len(self.previews) > 16:
+                self.previews.popitem(last=False)
+        return dict(data, token=token)
+
+    def selected(self, selection):
+        with self.preview_lock:
+            preview = self.previews.get(selection.token)
+        if not preview or time.monotonic() - preview[0] > 3600:
+            raise HTTPException(409, '조회가 만료되었습니다. 목록을 다시 조회해 주세요.')
+        positions = set(selection.positions)
+        if len(positions) != len(selection.positions):
+            raise HTTPException(422, '선택 위치가 중복되었습니다.')
+        chosen, videos = [], set()
+        for item in preview[2]:
+            if item['position'] not in positions:
+                continue
+            positions.remove(item['position'])
+            vid = item['video_id']
+            if not vid or item['unavailable_reason']:
+                raise HTTPException(422, '접근 불가 항목은 선택할 수 없습니다.')
+            if vid not in videos:
+                videos.add(vid)
+                chosen.append(item)
+        if positions or not chosen:
+            raise HTTPException(422, '선택한 곡이 원본 목록과 일치하지 않습니다.')
+        return preview[1], chosen
+
+    def _start(self, key, tasks):
+        self.active = key
+        self.pausing = False
+        tasks.add_task(self.run, key)
+
+    def save(self, selection: Selection, background_tasks: BackgroundTasks):
+        name = selection.name.strip()
+        key = selection.token
+        if not name:
+            raise HTTPException(422, '저장할 목록 이름을 입력해 주세요.')
+        p = self.player
+        with p.data_lock:
+            with dm.transaction(p.DB_PATH, immediate=False) as db:
+                if not duplicate_review.enabled(db):
+                    raise HTTPException(409, '지문이 준비된 DB 버전 6에서만 일괄 등록할 수 있습니다.')
+                ready = installed(db)
+                if ready and db.execute('SELECT 1 FROM saved_playlists WHERE id=?', (key,)).fetchone():
+                    return {'id': key, 'existing': True}
+                if ready and db.execute('SELECT 1 FROM saved_playlists WHERE name=?', (name,)).fetchone():
+                    raise HTTPException(409, '같은 이름의 저장 목록이 있습니다. 이름을 변경해 주세요.')
+            if self.active:
+                raise HTTPException(409, '다른 목록을 처리 중입니다. 저장 목록에서 진행 상황을 확인해 주세요.')
+            source, items = self.selected(selection)
+            if not ready:
+                try:
+                    backup_before_install(p.DB_PATH)
+                except (OSError, sqlite3.Error) as exc:
+                    raise HTTPException(503, 'DB 백업에 실패해 저장을 중단했습니다. 경로와 여유 공간을 확인하세요.') from exc
+            with dm.transaction(p.DB_PATH) as db:
+                if not ready:
+                    for sql in _TABLES.values():
+                        db.execute(sql)
+                db.execute('INSERT INTO saved_playlists(id,source_id,name) VALUES(?,?,?)', (key,source,name))
+                db.executemany("""INSERT INTO saved_playlist_entries
+                    (list_id,position,video_id,title,artist,state) VALUES (?,?,?,?,?,'queued')""",
+                    [(key, item['position'], item['video_id'], item['title'][:200], item['artist'][:200])
+                     for item in items])
+            self._start(key, background_tasks)
+            return {'id': key, 'existing': False}
+
+    def _prepare(self, key):
+        p = self.player
+        with p.data_lock:
+            if self.pausing:
+                return None
+            with dm.transaction(p.DB_PATH) as db:
+                row = db.execute("""SELECT * FROM saved_playlist_entries
+                    WHERE list_id=? AND state='queued' ORDER BY position LIMIT 1""", (key,)).fetchone()
+                if not row:
+                    return None
+                pos = row['position']
+                db.execute("UPDATE saved_playlist_entries SET state='working' WHERE list_id=? AND position=?", (key,pos))
+            try:
+                rid = self._claim(row)
+            except Exception as exc:
+                message = exc.detail if isinstance(exc, HTTPException) else '곡 준비 실패'
+                self._fail(key, pos, message)
+                rid = None
+            return pos, rid
+
+    def _claim(self, row):
+        # 단일 곡 신청과 동일한 출처 검사, 파일 검증, 예약 절차를 사용한다.
+        p = self.player
+        vid, key, pos = row['video_id'], row['list_id'], row['position']
+        rid = row['request_id']
+        source = ('youtube',vid)
+        with dm.transaction(p.DB_PATH) as db:
+            ids = p.source_song_ids(db,source)
+            if len(ids) > 1:
+                raise HTTPException(409,'한 영상에 보관곡이 여러 개 있습니다.')
+            pending = [r for r in db.execute("""SELECT request_id,source_url,status,reserved_song_id FROM requests
+                WHERE status NOT IN ('registered','cancelled')""") if p.source_key(r['source_url']) == source]
+            own = next((r for r in pending if r['request_id'] == rid),None)
+            if rid and (not own or own['status'] not in ('received','waiting_audio') or rid in p.active_auto_requests):
+                raise HTTPException(409,'신청 상태를 확인해 주세요.')
+            if ids:
+                sid = next(iter(ids))
+                song = next((s for s in p.load_songs(db)['songs'] if s['id']==sid),None)
+                if not song or not p.playable(song):
+                    raise HTTPException(409,'보관곡의 파일 또는 분석 정보가 없습니다.')
+                if own and own['reserved_song_id']:
+                    raise HTTPException(409,'기존 예약 파일과 등록곡을 확인해 주세요.')
+                if own:
+                    db.execute("""UPDATE requests SET status='registered',song_id=?,processing_error=NULL,
+                          completed_at=CURRENT_TIMESTAMP WHERE request_id=?""", (sid,rid))
+                db.execute("""UPDATE saved_playlist_entries SET song_id=?,state='reused',error=NULL
+                    WHERE list_id=? AND position=?""", (sid,key,pos))
+                return None
+            if any(r['request_id'] != rid and (r['status'] != 'received' or r['request_id'] in p.active_auto_requests)
+                   for r in pending):
+                raise HTTPException(409,'같은 영상의 신청이 이미 있습니다. 처리 후 재시도하세요.')
+        # 자동 대기열 추가는 사용하지 않는다. 대기열을 바꾸지 않는 요청으로 분석까지 진행한다.
+        record = None if rid else p.new_request_record(row['title'],row['artist'],
+                                                       'https://music.youtube.com/watch?v='+vid)
+        with dm.transaction(p.DB_PATH) as db:
+            if record:
+                data_repository.insert_request(db, record)
+                rid = record['request_id']
+                db.execute('UPDATE saved_playlist_entries SET request_id=? WHERE list_id=? AND position=?',
+                           (rid,key,pos))
+            db.execute('UPDATE requests SET processing_error=NULL WHERE request_id=?', (rid,))
+        p.active_auto_requests.add(rid)
+        return rid
+
+    def _fail(self, key, pos, message):
+        with dm.transaction(self.player.DB_PATH) as db:
+            db.execute("""UPDATE saved_playlist_entries SET state='failed',error=?
+                WHERE list_id=? AND position=? AND state='working'""", (message,key,pos))
+
+    async def run(self, key):
+        p = self.player
+        try:
+            while True:
+                pair = await run_in_threadpool(self._prepare, key)
+                if pair is None:
+                    break
+                pos, rid = pair
+                if not rid:
+                    continue
+                try:
+                    await p.process_auto_request(rid)
+                except Exception:
+                    logging.exception('저장 목록의 개별 신청 처리 실패')
+                # 성공과 중복 확인 대기는 요청 갱신과 함께 확정된다. 남은 한 곡만 실패 처리한다.
+                with p.data_lock:
+                    self._fail(key, pos, '다운로드 또는 분석 실패')
+        finally:
+            with p.data_lock:
+                self.active = None
+                self.pausing = False
+
+    def _require(self, db, key):
+        row = installed(db) and db.execute('SELECT * FROM saved_playlists WHERE id=?', (key,)).fetchone()
+        if not row:
+            raise HTTPException(404, '저장 목록을 찾을 수 없습니다.')
+        return dict(row)
+
+    def index(self, response: Response):
+        response.headers['Cache-Control'] = 'no-store'
+        with dm.transaction(self.player.DB_PATH, immediate=False) as db:
+            if not installed(db):
+                return []
+            rows = db.execute("""SELECT l.id,l.name,count(e.position) AS total,
+                count(DISTINCT e.song_id) AS ready FROM saved_playlists l
+                LEFT JOIN saved_playlist_entries e ON e.list_id=l.id GROUP BY l.id ORDER BY l.rowid DESC""")
+            return [dict(r,active=(self.active==r['id'])) for r in rows]
+
+    def _items(self, db, key):
+        rows = db.execute("""SELECT e.*,r.status AS phase,s.title AS local_title,s.artist AS local_artist
+            FROM saved_playlist_entries e LEFT JOIN requests r ON r.request_id=e.request_id
+            LEFT JOIN songs s ON e.song_id=s.song_id WHERE e.list_id=? ORDER BY e.position""", (key,))
+        seen = set()
+        for row in rows:
+            item = dict(row)
+            sid = item['song_id']
+            if sid:
+                item['title'] = item.pop('local_title')
+                item['artist'] = item.pop('local_artist')
+                # 서로 다른 출처가 한 보관곡으로 확정되면 첫 번째 원본 위치만 수록한다.
+                if sid in seen:
+                    item['state'] = 'duplicate'
+                seen.add(sid)
+            elif item['state'] in ('reused','new') or (item['state']=='review' and not item['request_id']):
+                item.update(state='failed', error='연결한 음원 또는 신청을 찾을 수 없습니다.')
+            elif item['state']=='review' and item['request_id'] in self.player.active_auto_requests:
+                item['state'] = 'working'
+            yield item
+
+    def detail(self, key: str, response: Response):
+        response.headers['Cache-Control'] = 'no-store'
+        with self.player.data_lock, dm.transaction(self.player.DB_PATH, immediate=False) as db:
+            info = self._require(db, key)
+            return dict(info,items=list(self._items(db,key)),active=self.active==key,
+                        pausing=self.active==key and self.pausing)
+
+    def pause(self, key: str):
+        with self.player.data_lock:
+            if self.active == key:
+                self.pausing = True
+            return {'id': key}
+
+    def resume(self, key: str, background_tasks: BackgroundTasks, retry: bool = False):
+        with self.player.data_lock:
+            if self.active:
+                raise HTTPException(409, '실행 중인 목록 처리가 끝난 뒤 다시 시도하세요.')
+            with dm.transaction(self.player.DB_PATH) as db:
+                self._require(db,key)
+                if retry:
+                    db.execute("""UPDATE saved_playlist_entries SET state='queued',error=NULL WHERE list_id=?
+                        AND (state='failed' OR (state IN ('reused','new') AND song_id IS NULL)
+                        OR (state='review' AND request_id IS NULL))""", (key,))
+                if not db.execute("SELECT 1 FROM saved_playlist_entries WHERE list_id=? AND state='queued'",
+                                  (key,)).fetchone():
+                    raise HTTPException(409, '다시 처리할 곡이 없습니다.')
+            self._start(key, background_tasks)
+        return {'id': key}
+
+    def retry(self, key: str, background_tasks: BackgroundTasks):
+        return self.resume(key, background_tasks, retry=True)
+
+    def append(self, key: str):
+        # 이 동작은 사용자가 별도로 요청할 때만 실행한다. 재생 중인 곡과 기존 대기곡은 유지한다.
+        p = self.player
+        with p.data_lock:
+            with dm.transaction(p.DB_PATH, immediate=False) as db:
+                self._require(db,key)
+                rows = list(self._items(db,key))
+            if self.active == key or any(r['state'] in ('working','queued','review') for r in rows):
+                raise HTTPException(409, '가져오기와 중복 확인을 먼저 마쳐 주세요.')
+            pid = p.default_playlist_id()
+            with dm.transaction(p.DB_PATH) as db:
+                songs = {s['id']:s for s in p.load_songs(db)['songs']}
+                members = {r[0] for r in db.execute('SELECT song_id FROM playlist_songs WHERE playlist_id=?',(pid,))}
+                occupied = {p.source_key(songs[s]['source_url']) for s in members}
+                occupied.discard(None)
+                added = 0
+                for row in rows:
+                    sid = row['song_id']
+                    if not sid or sid in members or sid not in songs:
+                        continue
+                    source = p.source_key(songs[sid]['source_url'])
+                    if source in occupied or not p.playable(songs[sid]):
+                        continue
+                    playlist_manager.add_song_in_transaction(db, pid, sid)
+                    members.add(sid)
+                    if source:
+                        occupied.add(source)
+                    added += 1
+                if added:
+                    p.sync_playback_membership(db, pid)
+        return {'added': added}
+
+
+def install(app, player):
+    manager = SavedPlaylists(player)
+    base = '/api/saved-playlists'
+    app.get(base)(manager.index)
+    app.post(base)(manager.save)
+    app.get(base+'/{key}')(manager.detail)
+    app.post(base+'/{key}/pause')(manager.pause)
+    app.post(base+'/{key}/resume')(manager.resume)
+    app.post(base+'/{key}/retry')(manager.retry)
+    app.post(base+'/{key}/append')(manager.append)
+    return manager

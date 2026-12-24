@@ -1,0 +1,123 @@
+/* 제목의 두 탭은 밑줄로 표시하고, 곡 검색·URL 입력의 기존 버튼은 유지한다. */
+#modal .add-mode-tabs{display:flex;align-items:center;gap:1.1em;min-width:0;font-size:clamp(17px,1.9cqw,30px)}
+#modal .add-mode-tabs button{position:relative;padding:.36em 0 .45em;line-height:1.32;white-space:nowrap;font-weight:600;color:#a7b9ad}
+#modal .add-mode-tabs button[aria-selected=true]{color:var(--cream)}
+#modal .add-mode-tabs button[aria-selected=true]::after{content:"";position:absolute;bottom:0;left:0;right:0;height:2px;background:var(--gold);border-radius:2px}
+#modal .add-mode-tabs button:hover{color:var(--cream)}
+#modal .add-mode-tabs button:disabled{opacity:.55}
+#modal .list-preview{font-size:clamp(14px,1.29cqw,21px);line-height:1.45;overflow-wrap:anywhere}
+.list-url-label{display:block;color:#d6e0d5;font-weight:500;font-size:.94em;margin:.4em 0 .62em}
+.list-url-form{display:flex;gap:.5em;align-items:stretch}
+.list-url-form input.field{flex:1;min-width:0;padding:.8em;font-size:1em;border-radius:.55em}
+.list-lookup{flex:none;padding:0 1em;border-radius:.55em;background:var(--burgundy);color:var(--cream);font-weight:600;min-height:2.9em}
+.list-lookup:hover:not(:disabled){background:#903b4b}
+.list-lookup:disabled{opacity:.72}
+.list-hint,.list-message:not(:empty){font-size:.88em;line-height:1.6;word-break:keep-all;margin:.82em 0 0}
+.list-hint{color:#b8c8bb}
+.list-message{color:#f1d6a1}
+.list-summary{border-top:1px solid #ffffff20;margin-top:1.15em;padding:1.1em 0 .8em}
+.list-summary h4{font-size:1.16em;line-height:1.4;color:var(--cream);margin:0 0 .22em}
+.list-summary>div{color:var(--gold);font-size:.9em}
+.list-songs{position:relative;list-style:none;margin:0;padding:0;max-height:36vh;max-height:min(36dvh,23em);overflow-y:auto;overscroll-behavior:contain;scrollbar-width:thin;scrollbar-color:#728975 transparent}
+.list-songs:focus-visible{outline:2px solid var(--gold);outline-offset:2px}
+.list-entry{display:grid;grid-template-columns:minmax(2.1em,auto) minmax(0,1fr) auto;gap:.65em;align-items:center;border-top:1px solid #ffffff12;padding:.7em .35em .7em 0}
+.list-name{font-weight:500;line-height:1.4}
+.list-artist,.list-time,.list-number{color:#b4c5b9;font-size:.85em}
+.list-artist:not(:empty){margin-top:.18em}
+.list-number,.list-time{text-align:right;font-variant-numeric:tabular-nums}
+.list-issue{color:#f5d9a8;font-size:.8em;word-break:keep-all;max-width:6.5em;text-align:right}
+.list-more{display:block;width:100%;padding:.7em;margin-top:.6em;border-radius:.6em;background:#182f26;color:var(--gold);font-size:.9em}
+@media(max-aspect-ratio:3/4){
+    #modal .add-mode-tabs{font-size:clamp(17px,4.5cqw,26px)}
+    #modal .list-preview{font-size:clamp(14px,3.25cqw,19px);padding-top:.65em}
+    .list-url-form input.field{font-size:max(16px,1em);padding:.68em}
+    .list-lookup{padding:0 .78em}
+    .list-entry{gap:.52em;grid-template-columns:minmax(1.6em,auto) minmax(0,1fr) auto}
+}
+/* 휴대폰에서는 플레이어 본체의 가로세로 비율과 별개로 목록 입력 공간을 확보한다. */
+@media(max-width:560px),(max-height:520px){
+    #modal.playlist-mode{width:min(90vw,480px);padding:16px;border-radius:14px}
+    #modal.playlist-mode .modal-head{margin-bottom:10px}
+    #modal.playlist-mode #modalClose{width:36px;height:36px}
+    #modal.playlist-mode #modalClose .icon{width:18px;height:18px}
+    #modal.playlist-mode .list-preview{padding-top:0}
+}
+@media(max-height:520px) and (orientation:landscape){
+    #modal.playlist-mode{max-height:94dvh;padding:10px 16px}
+    #modal.playlist-mode .modal-head{margin-bottom:4px}
+    .list-url-label{margin:.2em 0 .4em}
+    .list-summary{margin-top:.65em;padding:.6em 0}
+    .list-songs{max-height:32dvh}
+}
+/* 행 전체를 눌러 선택한다. 원본 번호와 재생 시간은 제외한 상태에서도 읽을 수 있다. */
+.list-line,.list-footer,.saved-actions,.saved-row{display:flex;align-items:center;justify-content:space-between;gap:.65em}
+.list-link{flex:none;color:var(--gold);font-size:.87em;font-weight:500;min-height:2.45em;white-space:nowrap;padding:0 .22em}
+.list-link:hover{color:var(--cream);text-decoration:underline}
+.list-link:disabled,.list-save:disabled,.list-soft:disabled{opacity:.52}
+.list-name-input{display:block;width:100%;min-width:0;background:transparent;border:0;border-bottom:1px solid transparent;border-radius:0;color:var(--cream);font-weight:600;font-size:max(16px,1.14em);line-height:1.4;padding:0 0 .15em;text-overflow:ellipsis}
+.list-name-input:hover,.list-name-input:focus{border-bottom-color:var(--gold)}
+.list-summary:has(.list-name-input){margin-top:.8em;padding:.74em 0 .3em}
+.list-summary .list-line{font-size:.86em;line-height:1.4;color:#bbccbf}
+.list-pick-tools:not([hidden]){display:flex;align-items:center;flex:none;margin-left:auto}
+.list-pick-tools .list-exclude:not([hidden]){display:flex;align-items:center;padding-right:.64em}
+.list-pick-tools .list-exclude[hidden]{display:none}
+.list-pick-tools .list-exclude:not([hidden])+.list-all{display:flex;align-items:center;padding-left:0}
+.list-pick-tools .list-exclude:not([hidden])+.list-all::before{content:"";height:.94em;width:1px;background:#ffffff38;margin-right:.85em}
+.list-line .list-link{font-size:1em}
+.list-line .list-url-label+.list-link{font-size:.88em}
+.list-choice .list-entry{grid-template-columns:minmax(1.65em,auto) minmax(0,1fr) auto auto;cursor:pointer;min-height:3.7em;gap:.7em}
+.list-choice .list-entry:hover{background:#fff1}
+.list-track,.list-name,.list-artist{display:block;min-width:0}
+.list-check{appearance:none;-webkit-appearance:none;margin:0;width:1.16em;height:1.16em;min-width:18px;min-height:18px;border-radius:50%;border:1.5px solid #99ac9f;display:grid;place-content:center;cursor:pointer;background:transparent}
+.list-check:checked{background:var(--gold);border-color:var(--gold)}
+.list-check:checked::after{content:"";width:.51em;height:.27em;border-left:2px solid #183427;border-bottom:2px solid #183427;transform:translateY(-.08em) rotate(-45deg)}
+.list-choice .list-entry:has(.list-check:not(:checked)) .list-track{opacity:.58}
+.list-choice .list-entry:has(.list-check:disabled){cursor:default}
+.list-check:disabled{cursor:default;opacity:.32}
+.list-footer{border-top:1px solid #ffffff24;margin-top:.5em;padding-top:.9em}
+.list-selection{font-size:.84em;line-height:1.55;color:#c9d7ca;word-break:keep-all}
+.list-save,.list-soft{border-radius:.6em;min-height:2.9em;padding:.7em 1.2em;color:var(--deep);background:var(--gold);font-weight:600;white-space:nowrap;font-size:.95em;flex:none}
+.list-save:hover:not([disabled]){background:#e6d19f}
+.list-soft{background:#172f25;color:var(--cream)}
+.list-output .list-songs{max-height:min(33dvh,20.6em)}
+.list-output .list-more{font-size:.85em;margin-top:.32em;padding:.57em}
+.saved-catalog{max-height:48dvh;overflow:auto}
+.saved-row{width:100%;min-height:3.6em;border-top:1px solid #ffffff20;text-align:left;padding:.85em .24em}
+.saved-row span:first-child{font-weight:500;overflow-wrap:anywhere;min-width:0}
+.saved-row span+span{flex:none;color:var(--gold);font-size:.9em}
+.saved-row:hover{background:#ffffff0c}
+.saved-actions{justify-content:flex-end;margin-top:.9em;flex-wrap:wrap}
+.saved-actions:empty{display:none}
+.saved-progress{display:block;width:100%;height:.3em;border:none;background:#ffffff20;border-radius:1em;margin-bottom:.95em;overflow:hidden;accent-color:var(--gold)}
+.saved-progress::-webkit-progress-bar{background:#ffffff15}
+.saved-progress::-webkit-progress-value{background:var(--gold)}
+.saved-progress::-moz-progress-bar{background:var(--gold)}
+.saved-shelf .list-entry .list-link{font-size:.85em}
+.saved-shelf .list-entry{grid-template-columns:minmax(1.65em,auto) minmax(0,1fr) auto}
+@media(max-width:560px),(max-height:600px){
+    .list-choice .list-entry{gap:.48em;padding:.68em .15em .68em 0}
+    .list-selection{font-size:.87em}
+    .list-footer{flex-direction:column;gap:.52em;padding-top:.68em}
+    .list-footer .list-save{width:100%}
+    .list-line .list-url-label{font-size:.87em}
+    .list-choice .list-check{min-width:19px;min-height:19px}
+    .list-line .list-url-label+.list-link{font-size:.84em}
+    .list-output .list-songs{max-height:31dvh}
+    .list-summary:has(.list-name-input){margin-top:.65em;padding-top:.64em}
+    .list-entry .list-issue{max-width:4.6em}
+    .saved-actions .list-save,.saved-actions .list-soft{flex:1;padding:.74em .7em}
+}
+@media(max-height:600px) and (orientation:landscape){
+    .list-footer{flex-direction:row;padding-top:.45em}
+    .list-footer .list-save{width:auto;padding:.68em .78em}
+    .list-output .list-songs{max-height:max(4.2em,calc(94dvh - 300px))}
+    .list-output .list-more{padding:.38em}
+    .list-summary:has(.list-name-input){margin-top:.4em;padding-top:.32em}
+    #modal.playlist-mode .list-line .list-url-label{margin:0}
+    .list-footer{margin-top:.32em}
+    .list-output .list-entry{padding-top:.43em;padding-bottom:.43em}
+}
+@media(max-width:560px) and (max-height:680px) and (orientation:portrait){
+    .list-output .list-songs{max-height:max(5em,calc(85dvh - 362px))}
+    .list-footer{padding-top:.48em}
+}

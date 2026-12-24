@@ -1,0 +1,186 @@
+"""실제 개인 DB에 접근하지 않고 저장 목록과 대기열의 분리를 검사한다."""
+import asyncio
+import shutil
+import sqlite3
+import tempfile
+import unittest
+from contextlib import closing
+from pathlib import Path
+from unittest.mock import patch
+
+from fastapi import BackgroundTasks
+from backend import main, saved_playlists as lists, database_manager as dm, playlist_preview
+import test_review_dev07 as review
+from tools.verify_music_pipeline import call_api
+
+BASE = '/api/saved-playlists'
+
+
+class SavedPlaylistTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        # 기존 합성 MP3 생성과 디코딩 검사를 그대로 사용한다.
+        review.ReviewTests.setUpClass.__func__(cls)
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.tmp.cleanup()
+
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name).resolve() / 'ChristmasPlayer'
+        self.audio = self.root / 'audio'
+        self.audio.mkdir(parents=True)
+        self.db = dm.initialize_database(self.root / 'data' / 'christmas.db')
+        self.downloads = []
+        self.samples = {1:'a', 2:'b', 3:'c', 4:'a'}
+
+        def download(url, dest):
+            number = int(main.source_key(url)[1])
+            self.downloads.append(number)
+            if number not in self.samples:
+                raise OSError('시험 다운로드 실패')
+            shutil.copyfile(self.source / (self.samples[number]+'.mp3'), dest)
+
+        mocked = patch.multiple(main, DB_PATH=self.db, PROJECT_DIR=self.root, AUDIO_DIR=self.audio,
+                                download_mp3=download, analyze_integrated=review.analysis,
+                                ensure_registered_cover=lambda s: None, active_auto_requests=set(),
+                                reanalysis_jobs={}, legacy_analysis_pins={})
+        mocked.start()
+        self.addCleanup(mocked.stop)
+        self.api('POST','/api/requests',dict(title='첫 곡',artist='가수',source_url='https://youtu.be/00000000001'),201)
+        self.assertEqual(self.rows('SELECT song_id FROM songs'), [('song_0001',)])
+        self.downloads.clear()
+        self.before = self.queue()
+
+    def rows(self, sql):
+        with dm.transaction(self.db, immediate=False) as db:
+            return [tuple(r) for r in db.execute(sql)]
+
+    def queue(self):
+        return [self.rows('SELECT * FROM '+table) for table in
+                ('playlists','playlist_songs','playback_items','playback_state')]
+
+    def api(self, method, path, data=None, expected=200):
+        status, result, _ = asyncio.run(call_api(main.app, method, path, data))
+        self.assertEqual(status, expected, result)
+        return result
+
+    def preview(self, ids):
+        entries = [dict(id=f'{i:011}',title='같은 제목',artist='가수') if i else None for i in ids]
+        with patch.object(playlist_preview, '_fetch', return_value=(dict(title='겨울',entries=entries),False)):
+            return self.api('POST','/api/music/playlist-preview',
+                            {'source_url':'https://music.youtube.com/playlist?list=PL0123456789'})
+
+    def choice(self, ids, positions, name='겨울'):
+        return dict(token=self.preview(ids)['token'],positions=positions,name=name)
+
+    def add(self, data):
+        path = BASE + '/' + self.api('POST',BASE,data)['id']
+        return path, self.api('GET',path)['items']
+
+    def test_original_order_and_exclusion(self):
+        data = self.preview([1,2,3,1,0])
+        self.assertTrue(data['items'][0]['known_source'])
+        self.assertFalse(data['items'][2]['known_source'])
+        self.assertEqual(self.api('GET',BASE),[])
+        body = dict(token=data['token'],positions=[4,3,1],name='겨울')
+        path, rows = self.add(body)
+        self.assertEqual([r['position'] for r in rows], [1,3])
+        self.assertEqual([r['state'] for r in rows], ['reused','new'],rows)
+        self.assertEqual(self.downloads, [3])
+        self.assertTrue(self.api('POST',BASE,body)['existing'])
+        self.assertEqual(self.before, self.queue())
+        self.assertEqual(self.rows('PRAGMA foreign_key_check'),[])
+        self.assertEqual(self.rows('PRAGMA user_version'),[(6,)])
+        self.assertEqual(self.api('GET',BASE)[0]['ready'],2)
+        backups = list(self.root.parent.glob('ChristmasPlayer_playlist_backups/*/christmas.db'))
+        self.assertEqual(len(backups),1)
+        with closing(sqlite3.connect(backups[0])) as db:
+            self.assertEqual(db.execute('SELECT COUNT(*) FROM songs').fetchone()[0],1)
+            self.assertFalse(lists.installed(db))
+        self.assertEqual(self.api('POST',path+'/append')['added'],1)
+        self.assertEqual(self.api('POST',path+'/append')['added'],0)
+        self.assertEqual(len(self.rows('SELECT * FROM playlist_songs')),2)
+
+    def test_unavailable_malformed_and_expired(self):
+        data = self.choice([1,0],[1])
+        for positions in ([2],[99],[1,1],[],[False]):
+            self.api('POST',BASE,dict(data,positions=positions),422)
+        self.api('POST',BASE,dict(data,token='a'*32),409)
+        self.assertEqual(self.api('GET',BASE),[])
+        self.assertEqual(self.downloads,[])
+        self.assertEqual(self.queue(), self.before)
+
+    def test_backup_failure_blocks_install(self):
+        with patch.object(lists,'backup_before_install',side_effect=OSError()):
+            self.api('POST',BASE,self.choice([1],[1]),503)
+        self.assertFalse(self.rows("SELECT name FROM sqlite_master WHERE name LIKE 'saved_%'"))
+        self.assertEqual(self.queue(),self.before)
+
+    def test_review_does_not_block_and_duplicates_collapse(self):
+        path,rows = self.add(self.choice([2,1,4,3],[1,2,3,4]))
+        self.assertEqual([r['state'] for r in rows],['review','reused','duplicate','new'],rows)
+        self.api('POST',path+'/append',None,409)
+        rid = rows[0]['request_id']
+        route = '/api/requests/'+rid+'/review'
+        info = self.api('GET',route)
+        self.api('POST',route,dict(decision='same',candidate_song_id='song_0001',revision=info['revision']))
+        data = self.api('GET',path)['items']
+        self.assertEqual([r['state'] for r in data],['reused','duplicate','duplicate','new'])
+        self.assertEqual(self.queue(),self.before)
+        self.assertTrue(self.preview([2])['items'][0]['known_source'])
+        self.assertEqual(self.rows('SELECT COUNT(*) FROM songs'),[(2,)])
+
+    def test_different_version_preserved(self):
+        path,rows = self.add(self.choice([2],[1]))
+        url = '/api/requests/'+rows[0]['request_id']+'/review'
+        self.api('POST',url,dict(decision='different',revision=self.api('GET',url)['revision']))
+        self.assertEqual(self.api('GET',path)['items'][0]['state'],'new')
+        self.assertEqual(self.queue(),self.before)
+        self.assertEqual(self.rows('SELECT COUNT(*) FROM audio_fingerprints'),[(2,)])
+
+    def test_failure_and_retry_only_failed(self):
+        path,rows = self.add(self.choice([9,1],[1,2]))
+        self.assertEqual([r['state'] for r in rows],['failed','reused'])
+        self.samples[9]='c'
+        self.api('POST',path+'/retry')
+        after=self.api('GET',path)['items']
+        self.assertEqual([r['state'] for r in after],['new','reused'],after)
+        self.assertEqual(rows[0]['request_id'],after[0]['request_id'])
+        self.assertEqual(self.downloads,[9,9])
+        self.assertEqual(self.before,self.queue())
+
+    def test_paused_restart_and_multiple_lists(self):
+        body = self.choice([1,3],[1,2])
+        tasks = BackgroundTasks()
+        key = main.saved_lists.save(lists.Selection(**body),tasks)['id']
+        path = BASE+'/'+key
+        try:
+            self.api('POST',BASE,self.choice([1],[1],'둘째'),409)
+            self.api('POST',path+'/pause')
+        finally:
+            asyncio.run(tasks())
+        self.assertEqual(self.downloads,[])
+        async def restart():
+            async with main.lifespan(main.app):
+                pass
+        asyncio.run(restart())
+        self.assertEqual(self.downloads,[])
+        self.api('POST',path+'/resume')
+        self.api('POST',BASE,self.choice([1],[1],'겨울'),409)
+        self.add(self.choice([1,3],[1,2],'둘째'))
+        self.assertEqual(len(self.api('GET',BASE)),2)
+        self.assertEqual(self.downloads,[3])
+        self.assertEqual(self.before,self.queue())
+        self.api('GET','/api/playback/overview')
+        self.api('GET','/api/playlist')
+
+    def test_121_tracks_selection_includes_final_page(self):
+        data = self.choice(list(range(1,122)),[1,121])
+        self.samples[121]='c'
+        _, rows = self.add(data)
+        self.assertEqual([r['position'] for r in rows],[1,121])
+        self.assertEqual(self.downloads,[121])
+        self.assertEqual(self.queue(),self.before)

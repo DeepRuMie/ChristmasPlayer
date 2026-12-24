@@ -5,6 +5,7 @@
 # ============================================================
 
 import sqlite3
+import sys
 import re
 import threading
 import tempfile
@@ -27,10 +28,10 @@ from fastapi.responses import FileResponse, JSONResponse, RedirectResponse
 from pydantic import BaseModel, Field, StrictInt, StrictBool, StrictStr
 from starlette.concurrency import run_in_threadpool
 
-from backend import duplicate_review
+from backend import duplicate_review, saved_playlists
 from backend import database_manager, data_repository, playlist_manager, cover_manager, playback_manager
 from backend.playback_order import DEFAULT_POLICY
-from backend import music_metadata, frontend_files, playback_state
+from backend import music_metadata, frontend_files, playback_state, playlist_preview
 from backend.audio_importer import AudioImportError, MAX_AUDIO_BYTES, publish_mp3
 from backend.audio_downloader import (
     AudioDownloadError, AudioDownloadTimeout, UnsupportedAudioSource,
@@ -89,6 +90,7 @@ async def lifespan(app: FastAPI):
         db.execute("""UPDATE requests SET processing_error = COALESCE(processing_error, ?)
                       WHERE auto_process = 1 AND status NOT IN ('registered','awaiting_confirmation','cancelled')""",
                    ('서버 재시작으로 처리 중단: 동일 URL로 다시 신청하여 재시도할 수 있습니다.',))
+        saved_playlists.recover(db)
     with data_lock:
         reconcile_missing_audio_locked()
     yield
@@ -167,6 +169,8 @@ def save_request(target, expected, connection=None):
             save_request(target, expected, db)
     elif not data_repository.update_request(connection, target, expected):
         raise HTTPException(status_code=409, detail="요청 상태가 변경되었습니다.")
+    else:
+        saved_playlists.request_changed(connection, target, expected)
 
 
 def reset_request_status(request_id, expected_status):
@@ -1324,7 +1328,11 @@ def guard_auto_request(request_id, *, check_source=False):
             if target is None:
                 return
             key = source_key(target['source_url'])
-            rows = db.execute("SELECT request_id,source_url,status FROM requests WHERE auto_process = 1 AND status != 'registered'")
+            # 저장 목록에서 처리하는 신청도 동일 출처의 동시 등록을 차단한다.
+            scope = "auto_process = 1"
+            if saved_playlists.installed(db):
+                scope += " OR request_id IN (SELECT request_id FROM saved_playlist_entries WHERE request_id IS NOT NULL)"
+            rows = db.execute(f"SELECT request_id,source_url,status FROM requests WHERE ({scope}) AND status != 'registered'")
             if any(row['request_id'] != request_id and source_key(row['source_url']) == key and
                    (row['request_id'] in active_auto_requests or row['status'] in ('importing', 'analyzing', 'fingerprinting', 'awaiting_confirmation')) for row in rows):
                 raise HTTPException(status_code=409, detail="동일 음원이 자동 처리 중입니다.")
@@ -2329,6 +2337,19 @@ def search_music(response: Response, q: str = Query(default='', max_length=200),
     response.headers['Cache-Control'] = 'no-store'
     try:
         return music_metadata.search_music(query, limit)
+    except music_metadata.MusicLookupError as error:
+        raise HTTPException(error.status, str(error)) from None
+
+
+saved_lists = saved_playlists.install(app, sys.modules[__name__])
+
+
+@app.post('/api/music/playlist-preview')
+def preview_music_playlist(request: MusicMetadataRequest, response: Response):
+    # 동기 라우터에서 목록만 조회한다. 재생 잠금이나 신청 및 등록 경로를 사용하지 않는다.
+    response.headers['Cache-Control'] = 'no-store'
+    try:
+        return saved_lists.preview(playlist_preview.preview(request.source_url))
     except music_metadata.MusicLookupError as error:
         raise HTTPException(error.status, str(error)) from None
 

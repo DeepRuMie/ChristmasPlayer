@@ -166,6 +166,8 @@
         };
         const controls = () => {
             const busy = writing();
+            const listTab = $('playlistAddTab');
+            if (listTab) listTab.disabled = !!this.addWriteBusy;
             find.disabled = !!this.addLookupBusy || busy;
             search.disabled = url.disabled = query.disabled = artistQuery.disabled = title.disabled = artist.disabled = busy;
             confirm.disabled = busy || !!this.addLookupBusy || !selected || !!this.addUncertain || !this.provider.initialized || this.provider.stale;
@@ -447,5 +449,6 @@
             }
         };
         setType(type);
+        if (typeof installPlaylistPreview === 'function') installPlaylistPreview(this, body);
     };
 })();
