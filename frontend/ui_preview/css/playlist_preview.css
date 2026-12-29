@@ -155,3 +155,22 @@
     .request-mode .saved-actions .list-destination{flex:1;min-width:8em}
     .request-mode .list-hint{margin-top:.34em}
 }
+
+/* 기존 다음 트랙 제목에 목록 관리 진입점을 배치한다. */
+#myPlaylistsBtn{font:inherit;color:inherit;text-align:left;white-space:nowrap;min-height:36px;padding:0}
+#myPlaylistsBtn span{font-size:.9em;color:var(--gold);padding-left:.3em}
+#myPlaylistsBtn:hover{color:var(--gold)}
+.my-list-form{display:flex;flex-direction:column;gap:.65em;min-width:0;width:100%;margin-top:.55em}
+.my-list-input,.my-list-select{width:100%;min-width:0;font-size:max(16px,1em);padding:.65em}
+.my-list-form [hidden],.my-playlists [hidden]{display:none!important}
+.my-list-title{margin:.65em 0 .15em;font-size:1.16em}
+.my-list-actions{gap:.45em;margin-top:.7em;flex-wrap:wrap}
+.my-list-actions .list-soft,.my-list-actions .list-save{white-space:normal;padding:.65em .85em}
+.my-list-track-actions{display:flex;align-items:center;gap:.12em}
+.my-list-track-actions button{min-width:1.6em;min-height:2.5em;font-size:1.05em}
+.my-list-songs{margin-top:.65em}
+.my-list-songs .list-entry{grid-template-columns:minmax(1.5em,auto) minmax(0,1fr) auto}
+@media(max-width:560px),(max-height:520px){
+    #myPlaylistsBtn{min-height:32px}
+    .my-list-actions .list-soft,.my-list-actions .list-save{font-size:.88em;min-height:2.7em}
+}

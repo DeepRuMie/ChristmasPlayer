@@ -28,7 +28,7 @@ from fastapi.responses import FileResponse, JSONResponse, RedirectResponse
 from pydantic import BaseModel, Field, StrictInt, StrictBool, StrictStr
 from starlette.concurrency import run_in_threadpool
 
-from backend import duplicate_review, saved_playlists
+from backend import duplicate_review, saved_playlists, my_playlists
 from backend import database_manager, data_repository, playlist_manager, cover_manager, playback_manager
 from backend.playback_order import DEFAULT_POLICY
 from backend import music_metadata, frontend_files, playback_state, playlist_preview
@@ -2346,6 +2346,7 @@ def search_music(response: Response, q: str = Query(default='', max_length=200),
 
 
 saved_lists = saved_playlists.install(app, sys.modules[__name__])
+my_playlists.install(app, sys.modules[__name__])
 
 
 @app.post('/api/music/playlist-preview')

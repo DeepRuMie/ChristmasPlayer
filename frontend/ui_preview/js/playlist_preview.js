@@ -537,6 +537,13 @@ function installPlaylistStatus(view, body) {
                 if(page===ticket){notice=error.message;writing=false;last='';update();}
             }
         }
+        function chooseDestination(name) {
+            if(writing||page!==ticket)return;
+            writing=true;clearTimeout(timer);
+            showPlaylistDestination(view,actions,{source:'import',source_id:id},name,
+                message=>{if(page===ticket){notice=message;writing=false;last='';update()}},
+                ()=>{if(page===ticket){writing=false;last='';update()}});
+        }
         async function action(path) {
             if (writing || ticket!==page) return;
             writing=true;
@@ -595,13 +602,13 @@ function installPlaylistStatus(view, body) {
             } else {
                 if (ready && !tally.review && !tally.working) {
                     actions.append(button('목록 합치기','list-soft merge-open',chooseTarget),
-                        button('다음 트랙에 추가','list-save',()=>action('append')));
+                        button('재생목록에 추가','list-save',()=>chooseDestination(data.name)));
                 }
             }
             info.textContent=data.active ? '창을 닫아도 계속 처리합니다. 일시정지는 현재 곡 처리 후 적용됩니다.'
                 : tally.review ? '중복 확인을 눌러 같은 녹음인지 확인해 주세요.'
                 : tally.queued ? '남은 곡은 이어서 가져올 수 있습니다.'
-                : ready+'곡 저장됨 · 다음 트랙에는 직접 추가할 때만 반영됩니다.';
+                : ready+'곡 저장됨 · 재생목록에 직접 추가할 수 있습니다.';
         }
         async function update() {
             if (page!==ticket || !modal.open || !shelf.isConnected || writing) return;

@@ -270,6 +270,30 @@ def sync(db, pid, mode, eligible, *, policy=pm.DEFAULT_POLICY, auto_order=True):
     return _save(db, state, old, before)
 
 
+def replace_queue_membership(db, pid, eligible):
+    # 현재 항목과 재생 이력을 보존하며 새 수록 목록으로 대기열 및 순환 상태를 초기화한다.
+    old = load(db, pid)
+    before = pm._snapshot(db, pid)
+    state = copy.deepcopy(old) if old else _new(db, pid)
+    current = before['current']
+    # 삭제 시 SQLite가 항목 ID를 재사용할 수 있으므로 기존 대기 항목을 가능한 한 유지한다.
+    db.execute("UPDATE playback_items SET is_locked=0 WHERE playlist_id=? AND status='WAITING'",(pid,))
+    sid = current['song_id'] if current else None
+    state['navigation'] = [sid] if sid else []
+    state['navigation_cursor'] = 0 if sid else -1
+    state['cycle_song_ids'] = []
+    state['cycle_consumed'] = []
+    state['cycle_status'] = 'inactive'
+    state['settings'].pop('_rotation_locks',None)
+    state['settings'].pop(smart.STATE_KEY,None)
+    if state['selected_mode'] == 'C':
+        _new_cycle(db,state,eligible)
+    else:
+        # 기존 자동 정렬 정책을 사용하며 명시적으로 새 순서를 계산한다.
+        _apply(db,state,None,eligible,force_smart=True)
+    return _save(db,state,old,before,force=True)
+
+
 def sync_after_missing_song(db, pid, song_id, eligible, before):
     # 삭제된 음원에 대한 이전/다음 탐색 및 순환 고정 참조를 함께 제거한다.
     old = require(db, pid)

@@ -198,6 +198,102 @@ class SavedPlaylistTests(unittest.TestCase):
         self.assertEqual(after[0]['error'],'영상 이용 불가 (HTTP 502)')
         self.assertEqual(self.before,self.queue())
 
+    def test_my_playlists_create_merge_edit_and_delete(self):
+        from backend import my_playlists as own
+        base='/api/my-playlists'
+        path,rows=self.add(self.choice([1,9,3],[1,2,3]))
+        source={'source':'import','source_id':path.rsplit('/',1)[1]}
+        self.assertEqual(self.api('GET',base),[])
+        self.assertFalse(self.rows("SELECT name FROM sqlite_master WHERE name='user_playlists'"))
+        with patch.object(own,'backup_database',side_effect=OSError('백업 실패')):
+            # API 예외는 내부 오류로 전달되므로 직접 DB 트랜잭션을 확인한다.
+            with self.assertRaises(OSError):
+                own.MyPlaylists(main).create(own.Create(name='실패',source='empty'))
+        self.assertFalse(self.rows("SELECT name FROM sqlite_master WHERE name='user_playlists'"))
+        a=self.api('POST',base,dict(source,name='겨울 저장'))
+        self.assertEqual(a['count'],2)
+        self.assertEqual([x['song_id'] for x in a['items']],[rows[0]['song_id'],rows[2]['song_id']])
+        self.assertEqual(self.api('POST',base,dict(source,name='겨울 저장'),409)['detail'],'같은 이름의 재생목록이 있습니다.')
+        b=self.api('POST',base,dict(name='새 목록',source='empty'))
+        target=base+'/'+b['id']
+        b=self.api('POST',target+'/merge',dict(source,revision=b['revision']))
+        self.assertEqual(b['count'],2)
+        b=self.api('POST',target+'/merge',dict(source,revision=b['revision']))
+        self.assertEqual(b['added'],0)
+        self.api('POST',target+'/rename',{'name':'정리','revision':1},409)
+        b=self.api('POST',target+'/rename',{'name':'정리','revision':b['revision']})
+        b=self.api('POST',target+'/edit',{'revision':b['revision'],'song_ids':[rows[2]['song_id'],rows[0]['song_id']]})
+        self.assertEqual([x['song_id'] for x in b['items']],[rows[2]['song_id'],rows[0]['song_id']])
+        b=self.api('POST',target+'/edit',{'revision':b['revision'],'song_ids':[rows[2]['song_id']]})
+        self.api('POST',target+'/delete',{'revision':b['revision']})
+        self.assertEqual(self.api('GET',base+'/'+a['id'])['count'],2)
+        self.assertEqual(self.queue(),self.before)
+        self.assertEqual(self.rows('SELECT COUNT(*) FROM songs'),[(2,)])
+        self.assertEqual(len(list(self.root.glob('logs/DEV07_03F_backups/*/christmas.db'))),1)
+        self.assertEqual(self.rows('PRAGMA user_version'),[(6,)])
+        self.assertEqual(self.rows('PRAGMA foreign_key_check'),[])
+
+    def test_my_playlists_queue_snapshot_and_transfer(self):
+        from backend import playback_state as ps, playback_manager as pm
+        base='/api/my-playlists'
+        path,rows=self.add(self.choice([3,1,2],[1,2,3]))
+        route='/api/requests/'+rows[2]['request_id']+'/review'
+        self.api('POST',route,dict(decision='different',revision=self.api('GET',route)['revision']))
+        source=dict(source='import',source_id=path.rsplit('/',1)[1])
+        saved=self.api('POST',base,dict(source,name='겨울'))
+        from_saved=dict(source='saved',source_id=saved['id'])
+        before=self.api('POST',base,dict(name='현재',source='queue'))
+        self.assertEqual(before['count'],1)
+        result=self.api('POST',base+'/transfer',dict(from_saved,mode='append'))
+        self.assertEqual(result['added'],2)
+        self.assertEqual(self.api('POST',base+'/transfer',dict(from_saved,mode='append'))['added'],0)
+        pid=main.default_playlist_id()
+        for mode in ['C','A','B']:
+            with dm.transaction(self.db) as db:
+                eligible,_=main.playback_eligibility(db,pid)
+                ps.configure(db,pid,None,eligible,selected_mode=mode)
+                if not pm._current(db,pid):
+                    state=ps.load(db,pid)
+                    ps.start(db,pid,mode,eligible,None,None)
+                old=pm._snapshot(db,pid)
+                rev=ps.load(db,pid)['state_revision']
+            self.api('POST',base+'/transfer',dict(from_saved,mode='replace',queue_revision=rev+1),409)
+            replaced=self.api('POST',base+'/transfer',dict(from_saved,mode='replace',queue_revision=rev))
+            self.assertEqual(replaced['count'],3)
+            with dm.transaction(self.db,immediate=False) as db:
+                new=pm._snapshot(db,pid)
+                self.assertEqual(new['current'],old['current'])
+                self.assertEqual(ps.load(db,pid)['selected_mode'],mode)
+                self.assertEqual(len(new['waiting']),2)
+        updated=self.api('POST',base+'/'+before['id']+'/overwrite',dict(source='queue',revision=before['revision']))
+        self.assertEqual(updated['count'],3)
+        self.assertEqual(self.api('GET',base+'/'+saved['id'])['items'],saved['items'])
+        empty=self.api('POST',base,dict(name='빈 목록',source='empty'))
+        self.api('POST',base+'/transfer',dict(source='saved',source_id=empty['id'],mode='replace',
+                     queue_revision=self.rows("SELECT state_revision FROM playback_state")[0][0]),409)
+        # 현재 재생곡을 제외한 목록으로 교체해도 기존 현재 항목을 보존하고 다음 곡으로 넘어간다.
+        with dm.transaction(self.db) as db:
+            eligible,_=main.playback_eligibility(db,pid)
+            ps.configure(db,pid,None,eligible,selected_mode='C')
+            current=pm._snapshot(db,pid)['current']
+            history=[tuple(row) for row in pm._history(db,pid)]
+            revision=ps.load(db,pid)['state_revision']
+        subset=self.api('POST',base,dict(from_saved,name='교체용'))
+        keep=[row['song_id'] for row in subset['items'] if row['song_id']!=current['song_id']]
+        self.api('POST',base+'/'+subset['id']+'/edit',dict(revision=subset['revision'],song_ids=keep))
+        self.api('POST',base+'/transfer',dict(source='saved',source_id=subset['id'],mode='replace',queue_revision=revision))
+        with dm.transaction(self.db) as db:
+            self.assertEqual(pm._snapshot(db,pid)['current'],current)
+            self.assertEqual([tuple(row) for row in pm._history(db,pid)],history)
+            eligible,_=main.playback_eligibility(db,pid)
+            self.assertEqual(set(eligible),set(keep))
+            state=ps.load(db,pid)
+            ps.advance(db,pid,state['state_revision'],eligible,playback_id=current['playback_id'],
+                       created_at=current['created_at'],natural=True)
+            self.assertIn(pm._snapshot(db,pid)['current']['song_id'],keep)
+        self.assertEqual(self.rows('SELECT COUNT(*) FROM playlists'),[(1,)])
+        self.assertEqual(self.rows('PRAGMA foreign_key_check'),[])
+
     def test_paused_restart_and_multiple_lists(self):
         body = self.choice([1,3],[1,2])
         tasks = BackgroundTasks()

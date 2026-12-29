@@ -640,6 +640,7 @@ class ChristmasPlayerPreview {
             $("menuBtn").before(addBtn);
         }
         addBtn.onclick=()=>this.openPanel("add");
+        if($("myPlaylistsBtn"))$("myPlaylistsBtn").onclick=()=>{if(location.protocol!=="file:")this.openPanel("myPlaylists")};
         // 바로가기와 중복되는 더보기 메뉴 항목만 제거한다.
         $("menu").querySelector('[data-panel="add"]')?.remove();
         document.querySelectorAll("[data-panel]").forEach(b=>b.onclick=()=>this.openPanel(b.dataset.panel));
@@ -771,7 +772,7 @@ class ChristmasPlayerPreview {
         // 키보드 조작은 기존 이동 기능과 동일한 내부 정책을 사용한다.
         grip.addEventListener("keydown",e=>{if(!["ArrowUp","ArrowDown"].includes(e.key))return;e.preventDefault();const waiting=this.state().waiting;const index=waiting.findIndex(x=>x.playback_id===t.playback_id);const target=waiting[index+(e.key==="ArrowUp"?-1:1)];if(target){try{this.provider.move(t.playback_id,t.created_at,target.playback_id);this.renderQueue();$("tracks").querySelector(`[data-playback-id="${t.playback_id}"] .grip`)?.focus()}catch(err){this.error(err.message)}}});
     }
-    openPanel(name){this.closePopups();this.panel=name;$("modalTitle").textContent={add:"곡 추가",archive:"보관곡",requests:"신청 현황",history:"재생 이력",edit:"곡 정보 수정"}[name];this.renderPanel();if(!$("modal").open)$("modal").showModal()}
+    openPanel(name){this.closePopups();this.panel=name;$("modalTitle").textContent={add:"곡 추가",archive:"보관곡",requests:"신청 현황",history:"재생 이력",edit:"곡 정보 수정",myPlaylists:"내 재생목록"}[name];this.renderPanel();if(!$("modal").open)$("modal").showModal()}
     renderPanel(){const body=$("modalBody");body.replaceChildren();const state=this.state();
         if(this.panel==="add"){this.openAdd(body);return}
         if(this.panel==="archive"){
@@ -1744,11 +1745,15 @@ class ChristmasPlayerServerView extends ChristmasPlayerPreview {
     renderPanel(){
         const state=this.state();
         let body=$("modalBody");
+        if(this.panel!=='myPlaylists')this.myPlaylistsPanel?.dispose();
         // 곡 신청을 다시 그릴 때 저장 목록의 진행 화면과 스크롤은 유지한다.
         if(this.panel==='requests' && typeof installPlaylistStatus==='function'){
             body=installPlaylistStatus(this,body);
         }else{
             this.playlistStatus?.dispose();
+        }
+        if(this.panel==='myPlaylists' && typeof installMyPlaylists==='function'){
+            $('restoreAllBtn')?.remove();installMyPlaylists(this,body);return;
         }
         if(this.panel==='edit'){$('restoreAllBtn')?.remove();this.renderSongEditor(body);return}
         // 전체 복원은 보관곡 창에만 표시하고 다른 팝업의 헤더는 유지한다.
