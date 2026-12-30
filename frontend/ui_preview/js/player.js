@@ -728,7 +728,7 @@ class ChristmasPlayerPreview {
             finally{this.diceSelecting=false;}
         });
     }
-    renderMode(){const original=this.mode==="C";document.querySelectorAll("[data-mode]").forEach(b=>b.setAttribute("aria-pressed",String(b.dataset.mode===this.mode)));$("cfStatus").textContent="크로스페이드 · "+(original?"OFF":"ON");$("cfStatus").style.color=original?"#718478":"";$("autoGroup").classList.toggle("dim",original);$("auto").disabled=original;$("auto").setAttribute("aria-checked",String(this.auto&&!original));$("fade").disabled=this.auto||original;$("fadeGroup").classList.toggle("dim",this.auto||original);this.renderDiceMode(original);putIcon($("repeat"),this.repeat===2?"repeat1":"repeat");$("repeat").classList.toggle("active",this.repeat!==0);$("repeat").setAttribute("aria-label",["반복 없음","전체 반복","한 곡 반복"][this.repeat]);$("shuffle").classList.toggle("active",this.shuffled);$("shuffle").setAttribute("aria-pressed",String(this.shuffled))}
+    renderMode(){this.syncTempo?.();const original=this.mode==="C";document.querySelectorAll("[data-mode]").forEach(b=>b.setAttribute("aria-pressed",String(b.dataset.mode===this.mode)));$("cfStatus").textContent="크로스페이드 · "+(original?"OFF":"ON");$("cfStatus").style.color=original?"#718478":"";$("autoGroup").classList.toggle("dim",original);$("auto").disabled=original;$("auto").setAttribute("aria-checked",String(this.auto&&!original));$("fade").disabled=this.auto||original;$("fadeGroup").classList.toggle("dim",this.auto||original);this.renderDiceMode(original);putIcon($("repeat"),this.repeat===2?"repeat1":"repeat");$("repeat").classList.toggle("active",this.repeat!==0);$("repeat").setAttribute("aria-label",["반복 없음","전체 반복","한 곡 반복"][this.repeat]);$("shuffle").classList.toggle("active",this.shuffled);$("shuffle").setAttribute("aria-pressed",String(this.shuffled))}
     search(open){this.searchOpen=open;$("searchWrap").classList.toggle("open",open);$("searchWrap").inert=!open;$("searchBtn").classList.toggle("active",open);$("searchBtn").setAttribute("aria-expanded",String(open));if(open){this.closePopups();$("filter").focus()}else{$("filter").value="";$("filter").blur();this.renderQueue()}}
     closePopups(){$("menu").hidden=true;$("settingsPanel").hidden=true;$("menuBtn").setAttribute("aria-expanded","false");$("settings").setAttribute("aria-expanded","false")}
     togglePopup(id){const show=$(id).hidden;this.closePopups();$(id).hidden=!show;$(id==="menu"?"menuBtn":"settings").setAttribute("aria-expanded",String(show))}
@@ -2825,10 +2825,96 @@ const highlightStartLateLimit=plan=>Math.min(HIGHLIGHT_HARD_DRIFT,plan.length/2)
 const highlightHandoffMin=(plan,nextRange)=>Math.max(plan.inStart,nextRange.start-.25,
     plan.inEnd-Math.max(.25,Math.min(HIGHLIGHT_HARD_DRIFT,plan.length/2)));
 
+// 원곡 세션에만 배속을 적용하고 목표값은 현재 탭에서 유지한다.
+function bindOriginalTempo(view){
+    const dock=$('tempoDock'),toggle=$('tempoSwitch'),dial=$('tempoDial');
+    if(!dock||typeof ChristmasBpmEngine==='undefined')return;
+    const info=dock.parentElement, engine=ChristmasBpmEngine;
+    let enabled=false,target=null,drag=null,previous=null,reference=null;
+    const clamp=n=>Math.min(220,Math.max(80,Math.round(n)));
+    function sync(){
+        const s=view.session,track=s?.highlightTrack??view.state().current;
+        const visible=view.mode==='C';
+        const original=s?.mode==='C';
+        const active=visible&&enabled;
+        dock.hidden=!visible;
+        info.classList.toggle('tempoVisible',visible);
+        info.classList.toggle('tempoOpen',active);
+        dial.hidden=!active;
+        toggle.setAttribute('aria-pressed',String(active));
+        if(!active)drag=null;
+        if(original&&(!active)&&s.tempoManaged){
+            s.audio.playbackRate=1;s.tempoManaged=false;
+        }
+        if(!active){$('tempoNeedle').style.transform='rotate(-52deg)';return}
+        if(track!==previous||s!==sync.last){
+            reference=track?engine.analyze(track,'C',s?.audio.duration??track.audio?.duration).referenceBpm:null;
+            previous=track;sync.last=s;
+        }
+        if(target===null&&reference&&(!s||original))target=clamp(reference);
+        const value=target??160;
+        let label=s&&!original?'원곡 대기':!reference?'분석 없음':'재생 대기';
+        let detail=label;
+        if(original){
+            const a=s.audio;
+            const key=['preservesPitch','webkitPreservesPitch','mozPreservesPitch'].find(k=>k in a);
+            const p=engine.plan(reference,value,{enabled:true});
+            try{
+                if(!key)throw Error();
+                a[key]=true;
+                if(!a[key])throw Error();
+                if(Math.abs(a.playbackRate-p.rate)>1e-7)a.playbackRate=p.rate;
+                s.tempoManaged=true;
+                if(reference){
+                    const actual=p.effectiveBpm*a.playbackRate;
+                    label='현재 '+Number(actual.toFixed(1));
+                    detail='목표 '+value+' BPM · 환산 '+actual.toFixed(2)+' BPM · '+a.playbackRate.toFixed(3)+'배 · 박자 ×'+p.factor;
+                }
+            }catch{
+                a.playbackRate=1;label=detail='원속도 유지';
+            }
+        }
+        $('tempoNumber').textContent=value;
+        $('tempoDetail').textContent=label;
+        $('tempoNeedle').style.transform='rotate('+((value-150)*1.25)+'deg)';
+        dial.setAttribute('aria-valuenow',String(value));
+        dial.setAttribute('aria-valuetext','목표 '+value+' BPM, '+label);
+        dial.title=detail+' · 휠 또는 위아래 드래그';
+    }
+    view.syncTempo=sync;
+    const step=n=>{if(enabled&&!dial.hidden){target=clamp((target??160)+n);sync()}};
+    toggle.onclick=()=>{enabled=!enabled;sync()};
+    dock.addEventListener('keydown',e=>{
+        if(e.key===' ')e.stopPropagation();
+        if(!enabled||!['ArrowUp','ArrowDown'].includes(e.key))return;
+        e.preventDefault();e.stopPropagation();step(e.key==='ArrowUp'?1:-1);
+    });
+    let sum=0,last=0;
+    dock.addEventListener('wheel',e=>{
+        if(!enabled||e.ctrlKey||!e.deltaY)return;
+        e.preventDefault();e.stopPropagation();
+        if(e.timeStamp-last>180||sum*e.deltaY<0)sum=0;
+        last=e.timeStamp;sum+=e.deltaMode?Math.sign(e.deltaY)*40:e.deltaY;
+        if(Math.abs(sum)>=35){step(-Math.sign(sum));sum=0}
+    },{passive:false});
+    dial.onpointerdown=e=>{
+        if(!e.isPrimary||e.button!==0)return;
+        dial.setPointerCapture(e.pointerId);drag={id:e.pointerId,y:e.clientY};
+    };
+    dial.onpointermove=e=>{
+        if(!drag||drag.id!==e.pointerId)return;
+        const n=Math.trunc((drag.y-e.clientY)/10);
+        if(n){drag.y-=n*10;step(n)}
+    };
+    dial.onpointerup=dial.onpointercancel=dial.onlostpointercapture=()=>{drag=null};
+    sync();
+}
+
 class ChristmasPlayerAudioView extends ChristmasPlayerVisualView {
     attachAudio(prepared,track,options={}){
         prepared.highlightTrack=track;
         super.attachAudio(prepared,track,options);
+        this.syncTempo?.();
     }
     highlightPlan(s){
         const key=JSON.stringify([s.index,this.auto,this.fade]);
@@ -3160,6 +3246,7 @@ if(location.protocol==="file:"){
     // 로딩 실패 시에도 가상의 곡과 가짜 재생 상태를 표시하지 않는다.
     const emptyProvider={state:()=>({current:null,waiting:[],completed:[],history:[],archive:[],requests:[]}),member:()=>null};
     const view=new ChristmasPlayerSystemMediaView(emptyProvider);
+    bindOriginalTempo(view);
     if(typeof SongReview==='function'&&$('songReview')&&$('reviewBadge'))view.songReview=new SongReview(view);
     import("/player/js/api_provider.js?review=07D").then(({ApiMusicProvider})=>{
         view.provider=new ApiMusicProvider();return view.initialize();

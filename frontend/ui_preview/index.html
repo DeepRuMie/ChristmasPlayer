@@ -59,7 +59,26 @@
     #screen .header h1{display:flex;align-items:center;gap:.40em}
     #screen .header h1 .site-logo{display:block;width:1.35em;height:1.35em;object-fit:contain;flex:0 0 auto;transform:translateY(.01em)}
 </style>
-<script defer src="js/mock_provider.js"></script><script defer src="js/review.js?v=07D3"></script><script defer src="js/player.js?safari=S2&amp;review=07D&amp;lists=0703f"></script>
+<style>
+.song-info{position:relative}
+.song-info.tempoVisible{padding-right:52px;min-height:44px;box-sizing:border-box}
+.song-info.tempoOpen{padding-right:124px}
+#tempoDock{position:absolute;right:0;top:50%;transform:translateY(-50%);display:flex;align-items:center;color:var(--gold);border-radius:15px;user-select:none;-webkit-user-select:none}
+#tempoDock[hidden],#tempoDial[hidden]{display:none}
+.tempoOpen #tempoDock{background:#091f19bb;box-shadow:inset 0 0 0 1px #dfc48744}
+#tempoSwitch,#tempoDial{height:44px;display:flex;align-items:center;justify-content:center;flex-direction:column;line-height:1;box-sizing:border-box}
+#tempoSwitch{width:44px;border:0;border-radius:14px;background:transparent;color:inherit;padding:0;cursor:pointer;gap:2px;font:bold 11px/1 system-ui;letter-spacing:.06em}
+#tempoSwitch svg{width:26px;height:20px}
+#tempoSwitch[aria-pressed=true]{background:var(--gold);color:#12382c}
+#tempoNeedle{transform-origin:16px 17px;transition:transform .15s}
+#tempoDial{width:70px;cursor:ns-resize;touch-action:none;gap:3px;font-family:system-ui;font-variant-numeric:tabular-nums}
+#tempoNumber{font-size:19px}
+#tempoNumber:after{content:"↕";font-size:12px;margin-left:3px}
+#tempoDetail{font-size:10px;color:#f7ecd6;white-space:nowrap}
+#tempoDock :focus-visible{outline:2px solid #fff;outline-offset:2px}
+</style>
+<script defer src="js/bpm_engine.js?v=0803A"></script>
+<script defer src="js/mock_provider.js"></script><script defer src="js/review.js?v=07D3"></script><script defer src="js/player.js?safari=S2&amp;review=07D&amp;lists=0703f&amp;bpm=0803A"></script>
 <script defer src="js/playlist_preview.js?v=0703i"></script>
 <script defer src="js/my_playlists.js?v=0703i"></script>
 <script defer src="js/audio_rank_search.js?v=0702"></script>
@@ -73,7 +92,12 @@
 <div class="main-layout">
 <section class="player" aria-label="현재 재생곡">
 <button type="button" class="cover" id="cover" aria-label="일시정지"><span class="cover-frame"><span data-icon="snow"></span><span id="coverArtist">TWICE</span><span id="coverTitle">Merry &amp; Happy</span><svg viewBox="0 0 100 80" class="tree" aria-hidden="true"><path d="M50 4 25 35H38L12 65H88L62 35H75Z" fill="#254e39" stroke="#d8bd87"/><path d="M45 65H55V78H45Z" fill="#c8b184"/><g fill="#e4cc96"><circle cx="50" cy="23" r="2.5"/><circle cx="30" cy="55" r="2.5"/><circle cx="68" cy="52" r="2.5"/></g></svg></span></button>
-<div class="song-info"><h2 id="songTitle">Merry &amp; Happy</h2><p id="songArtist">TWICE</p></div>
+<div class="song-info"><h2 id="songTitle">Merry &amp; Happy</h2><p id="songArtist">TWICE</p><div id="tempoDock" hidden>
+<button id="tempoSwitch" type="button" aria-label="원곡 자동 BPM 보정" aria-pressed="false" title="자동 BPM 보정 켜기 / 끄기">
+<svg viewBox="0 0 32 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M3 21a14 14 0 1 1 26 0M5 10l3 2M16 3v3M27 10l-3 2"/><path id="tempoNeedle" d="M16 17V8"/><circle cx="16" cy="17" r="2" fill="currentColor"/></svg><span>bpm</span></button>
+<div id="tempoDial" role="spinbutton" tabindex="0" aria-label="목표 BPM" aria-valuemin="80" aria-valuemax="220" title="휠 · 위아래 드래그 · 방향키로 1씩 조절" hidden><b id="tempoNumber"></b><small id="tempoDetail"></small></div>
+</div>
+</div>
 <div class="progress"><input id="progress" type="range" min="0" max="190" step="1" value="52" aria-label="재생 위치"><div class="times"><span id="elapsed">0:52</span><span id="duration">3:10</span></div></div>
 <div class="transport"><div class="primary-controls"><button class="icon-btn previous" id="previous" data-icon="previous" aria-label="이전곡"></button><button class="icon-btn play" id="play" data-icon="pause" aria-label="일시정지"></button><button class="icon-btn next" id="next" data-icon="next" aria-label="다음곡"></button></div><div class="secondary-controls" id="originalControls"><button class="icon-btn" id="diceRoll" type="button" aria-label="무작위 기준곡 선택" title="무작위 기준곡 선택" hidden><canvas id="diceCanvas" width="272" height="272" aria-hidden="true"></canvas></button><button class="icon-btn" id="repeat" data-icon="repeat" aria-label="반복 없음"></button><button class="icon-btn" id="shuffle" data-icon="shuffle" aria-label="셔플" aria-pressed="false"></button></div><div class="volume-controls"><button class="icon-btn" id="mute" data-icon="volume" aria-label="음소거"></button><input id="volume" type="range" min="0" max="100" value="80" aria-label="볼륨"></div></div>
 </section>
