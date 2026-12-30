@@ -2841,20 +2841,22 @@ function bindOriginalTempo(view){
         info.classList.toggle('tempoVisible',visible);
         info.classList.toggle('tempoOpen',active);
         dial.hidden=!active;
+        $('tempoSource').hidden=!active;
         toggle.setAttribute('aria-pressed',String(active));
         if(!active)drag=null;
         if(original&&(!active)&&s.tempoManaged){
             s.audio.playbackRate=1;s.tempoManaged=false;
         }
-        if(!active){$('tempoNeedle').style.transform='rotate(-52deg)';return}
+        if(!active)return;
         if(track!==previous||s!==sync.last){
             reference=track?engine.analyze(track,'C',s?.audio.duration??track.audio?.duration).referenceBpm:null;
             previous=track;sync.last=s;
         }
         if(target===null&&reference&&(!s||original))target=clamp(reference);
         const value=target??160;
-        let label=s&&!original?'원곡 대기':!reference?'분석 없음':'재생 대기';
-        let detail=label;
+        // 원곡 수치는 배속과 박자 환산을 적용하기 전의 분석값이다.
+        const source=reference?Number(reference.toFixed(1)):'—';
+        let status=reference?'':' · 분석 없음';
         if(original){
             const a=s.audio;
             const key=['preservesPitch','webkitPreservesPitch','mozPreservesPitch'].find(k=>k in a);
@@ -2865,24 +2867,15 @@ function bindOriginalTempo(view){
                 if(!a[key])throw Error();
                 if(Math.abs(a.playbackRate-p.rate)>1e-7)a.playbackRate=p.rate;
                 s.tempoManaged=true;
-                if(reference){
-                    const actual=p.effectiveBpm*a.playbackRate;
-                    label='현재 '+Number(actual.toFixed(1));
-                    detail='목표 '+value+' BPM · 환산 '+actual.toFixed(2)+' BPM · '+a.playbackRate.toFixed(3)+'배 · 박자 ×'+p.factor;
-                }
             }catch{
-                a.playbackRate=1;label=detail='원속도 유지';
+                a.playbackRate=1;status=' · 원속도 유지';
             }
         }
         $('tempoNumber').textContent=value;
-        // 표시값만 분리하고 접근성 안내에는 전체 문구를 유지한다.
-        const current=$('tempoDetail'), numeric=label.startsWith('현재 ');
-        current.textContent=numeric?label.slice(3):label;
-        current.setAttribute('data-state',!numeric?'idle':Number(current.textContent)!==value?'limit':'normal');
-        $('tempoNeedle').style.transform='rotate('+((value-150)*1.25)+'deg)';
+        $('tempoDetail').textContent=source;
         dial.setAttribute('aria-valuenow',String(value));
-        dial.setAttribute('aria-valuetext','목표 '+value+' BPM, '+label);
-        dial.title=detail+' · 휠 또는 위아래 드래그';
+        dial.setAttribute('aria-valuetext','목표 '+value+' BPM'+status);
+        dial.title='목표 '+value+' BPM'+status+' · 휠 또는 위아래 드래그';
     }
     view.syncTempo=sync;
     const step=n=>{if(enabled&&!dial.hidden){target=clamp((target??160)+n);sync()}};
