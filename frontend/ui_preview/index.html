@@ -60,25 +60,30 @@
     #screen .header h1 .site-logo{display:block;width:1.35em;height:1.35em;object-fit:contain;flex:0 0 auto;transform:translateY(.01em)}
 </style>
 <style>
-.song-info{position:relative}
-.song-info.tempoVisible{padding-right:52px;min-height:44px;box-sizing:border-box}
-.song-info.tempoOpen{padding-right:124px}
-#tempoDock{position:absolute;right:0;top:50%;transform:translateY(-50%);display:flex;align-items:center;color:var(--gold);border-radius:15px;user-select:none;-webkit-user-select:none}
+/* 곡명과 가수명 두 행을 계기판과 공유한다. */
+.song-info.tempoVisible{display:grid;grid-template-columns:minmax(0,1fr) auto;grid-template-rows:auto auto;column-gap:clamp(8px,1.1cqw,20px);min-height:44px}
+.tempoVisible #songTitle,.tempoVisible #songArtist{grid-column:1;min-width:0}
+.tempoVisible #songTitle{grid-row:1;align-self:start}
+.tempoVisible #songArtist{grid-row:2;align-self:end}
+#tempoDock{grid-column:2;grid-row:1/3;align-self:stretch;display:flex;align-items:stretch;color:var(--gold);border-radius:12px;user-select:none;-webkit-user-select:none}
 #tempoDock[hidden],#tempoDial[hidden]{display:none}
 .tempoOpen #tempoDock{background:#091f19bb;box-shadow:inset 0 0 0 1px #dfc48744}
-#tempoSwitch,#tempoDial{height:44px;display:flex;align-items:center;justify-content:center;flex-direction:column;line-height:1;box-sizing:border-box}
-#tempoSwitch{width:44px;border:0;border-radius:14px;background:transparent;color:inherit;padding:0;cursor:pointer;gap:2px;font:bold 11px/1 system-ui;letter-spacing:.06em}
+#tempoSwitch,#tempoDial{min-height:44px;display:flex;align-items:center;justify-content:center;flex-direction:column;line-height:1;box-sizing:border-box}
+#tempoSwitch{width:clamp(44px,4cqw,72px);border:0;border-radius:12px;background:transparent;color:inherit;padding:0;cursor:pointer;gap:2px;font:bold 11px/1 system-ui;letter-spacing:.06em}
 #tempoSwitch svg{width:26px;height:20px}
 #tempoSwitch[aria-pressed=true]{background:var(--gold);color:#12382c}
 #tempoNeedle{transform-origin:16px 17px;transition:transform .15s}
-#tempoDial{width:70px;cursor:ns-resize;touch-action:none;gap:3px;font-family:system-ui;font-variant-numeric:tabular-nums}
-#tempoNumber{font-size:19px}
-#tempoNumber:after{content:"↕";font-size:12px;margin-left:3px}
-#tempoDetail{font-size:10px;color:#f7ecd6;white-space:nowrap}
-#tempoDock :focus-visible{outline:2px solid #fff;outline-offset:2px}
+#tempoDial{display:grid;grid-template-columns:3em 3.65em;cursor:ns-resize;touch-action:none;font:700 clamp(17px,2cqw,32px)/1 system-ui;font-variant-numeric:tabular-nums}
+#tempoDial span{display:grid;justify-items:center;align-content:center;gap:clamp(3px,.38cqw,7px);white-space:nowrap}
+#tempoDial span+span{border-left:1px solid #dfc48755;color:#fff3dc}
+#tempoDial small{font:600 clamp(12px,1.05cqw,17px)/1.15 system-ui}
+#tempoDial b{font:inherit}
+#tempoDetail[data-state="limit"]{color:#ffbb6b}
+#tempoDetail[data-state="idle"]{font-size:0.62em;font-weight:600}
+#tempoDock :focus-visible{outline:2px solid #fff;outline-offset:2px;border-radius:10px}
 </style>
 <script defer src="js/bpm_engine.js?v=0803A"></script>
-<script defer src="js/mock_provider.js"></script><script defer src="js/review.js?v=07D3"></script><script defer src="js/player.js?safari=S2&amp;review=07D&amp;lists=0703f&amp;bpm=0803A"></script>
+<script defer src="js/mock_provider.js"></script><script defer src="js/review.js?v=07D3"></script><script defer src="js/player.js?safari=S2&amp;review=07D&amp;lists=0703f&amp;bpm=0803A1"></script>
 <script defer src="js/playlist_preview.js?v=0703i"></script>
 <script defer src="js/my_playlists.js?v=0703i"></script>
 <script defer src="js/audio_rank_search.js?v=0702"></script>
@@ -95,7 +100,7 @@
 <div class="song-info"><h2 id="songTitle">Merry &amp; Happy</h2><p id="songArtist">TWICE</p><div id="tempoDock" hidden>
 <button id="tempoSwitch" type="button" aria-label="원곡 자동 BPM 보정" aria-pressed="false" title="자동 BPM 보정 켜기 / 끄기">
 <svg viewBox="0 0 32 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M3 21a14 14 0 1 1 26 0M5 10l3 2M16 3v3M27 10l-3 2"/><path id="tempoNeedle" d="M16 17V8"/><circle cx="16" cy="17" r="2" fill="currentColor"/></svg><span>bpm</span></button>
-<div id="tempoDial" role="spinbutton" tabindex="0" aria-label="목표 BPM" aria-valuemin="80" aria-valuemax="220" title="휠 · 위아래 드래그 · 방향키로 1씩 조절" hidden><b id="tempoNumber"></b><small id="tempoDetail"></small></div>
+<div id="tempoDial" role="spinbutton" tabindex="0" aria-label="목표 BPM" aria-valuemin="80" aria-valuemax="220" title="휠 · 위아래 드래그 · 방향키로 1씩 조절" hidden><span><small>목표 ↕</small><b id="tempoNumber"></b></span><span><small>현재</small><b id="tempoDetail"></b></span></div>
 </div>
 </div>
 <div class="progress"><input id="progress" type="range" min="0" max="190" step="1" value="52" aria-label="재생 위치"><div class="times"><span id="elapsed">0:52</span><span id="duration">3:10</span></div></div>

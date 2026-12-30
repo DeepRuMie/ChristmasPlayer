@@ -2875,7 +2875,10 @@ function bindOriginalTempo(view){
             }
         }
         $('tempoNumber').textContent=value;
-        $('tempoDetail').textContent=label;
+        // 표시값만 분리하고 접근성 안내에는 전체 문구를 유지한다.
+        const current=$('tempoDetail'), numeric=label.startsWith('현재 ');
+        current.textContent=numeric?label.slice(3):label;
+        current.setAttribute('data-state',!numeric?'idle':Number(current.textContent)!==value?'limit':'normal');
         $('tempoNeedle').style.transform='rotate('+((value-150)*1.25)+'deg)';
         dial.setAttribute('aria-valuenow',String(value));
         dial.setAttribute('aria-valuetext','목표 '+value+' BPM, '+label);
