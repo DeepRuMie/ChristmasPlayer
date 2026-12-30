@@ -2841,12 +2841,12 @@ function bindOriginalTempo(view){
         if(shown!==value){
             const direction=Math.sign(value-shown);
             const reel=$('tempoReel');
-            $('tempoAbove').textContent=value>80?value-1:'';
+            $('tempoAbove').textContent=value<220?value+1:'';
             $('tempoNumber').textContent=value;
-            $('tempoBelow').textContent=value<220?value+1:'';
+            $('tempoBelow').textContent=value>80?value-1:'';
             reel.getAnimations?.().forEach(a=>a.cancel());
             if(shown!==null&&!reduce.matches&&reel.animate){
-                reel.animate([{transform:'translateY('+direction*33.333+'%)'},{transform:'translateY(0)'}],
+                reel.animate([{transform:'translateY('+-direction*33.333+'%)'},{transform:'translateY(0)'}],
                     {duration:145,easing:'cubic-bezier(.2,.65,.26,1)'});
             }
             shown=value;
@@ -2854,8 +2854,8 @@ function bindOriginalTempo(view){
             dial.setAttribute('aria-valuetext','목표 '+value+' BPM');
             dial.title='목표 '+value+' BPM · 휠 또는 위아래 드래그';
         }
-        // 엔진이 선택한 박자 기준에서 감속과 가속을 각각 반원 절반에 대응시킨다.
-        const rate=engine.plan(reference,value,{enabled:true}).rate;
+        // 원곡 박자를 고정하여 목표값이 증가할 때 바늘 및 배속이 역전되지 않도록 한다.
+        const rate=engine.plan(reference,value,{enabled:true,factor:1}).rate;
         const span=rate<1?1-engine.limits.minRate:engine.limits.maxRate-1;
         $('tempoPointer').style.transform='rotate('+(-40+90*(rate-1)/span)+'deg)';
     }
@@ -2864,7 +2864,7 @@ function bindOriginalTempo(view){
         if(!active||!session||session!==view.session||session.mode!=='C'||session.terminal||session.audio.ended)return;
         const audio=session.audio;
         const key=['preservesPitch','webkitPreservesPitch','mozPreservesPitch'].find(k=>k in audio);
-        const rate=engine.plan(reference,target??160,{enabled:true}).rate;
+        const rate=engine.plan(reference,target??160,{enabled:true,factor:1}).rate;
         try{
             if(!key)throw Error();
             if(!audio[key])audio[key]=true;
@@ -2908,8 +2908,7 @@ function bindOriginalTempo(view){
         session=s;track=t;
         reference=t?engine.analyze(t,'C',s?.audio.duration??t.audio?.duration).referenceBpm:null;
         if(target===null&&reference&&(!s||s.mode==='C'))target=clamp(reference);
-        source.textContent=reference?Number(reference.toFixed(1)):'—';
-        source.classList.toggle('fraction',source.textContent.length>4);
+        source.textContent=reference?Math.round(reference):'—';
         $('tempoSource').title=reference?'원곡 '+source.textContent+' BPM':'원곡 BPM 분석 없음';
         paint();commit();
     }
@@ -2944,32 +2943,51 @@ function bindOriginalTempo(view){
     dial.onpointerdown=e=>{
         if(!active||!e.isPrimary||e.button!==0)return;
         stopMotion();dial.setPointerCapture(e.pointerId);
-        drag={id:e.pointerId,y:e.clientY,prev:e.clientY,time:e.timeStamp,v:0,touch:e.pointerType==='touch',moved:false};
+        drag={id:e.pointerId,y:e.clientY,time:e.timeStamp,touch:e.pointerType==='touch',moved:false,samples:[{y:e.clientY,t:e.timeStamp}]};
     };
+    // 최근 120ms의 손가락 이동을 속도로 환산한다. 아래로 밀면 큰 숫자가 내려온다.
+    function recordMotion(d,e){
+        const now=e.timeStamp,y=e.clientY;
+        if(!Number.isFinite(now)||!Number.isFinite(y))return;
+        d.samples.push({y,t:now});
+        while(d.samples.length>2&&d.samples[1].t<now-120)d.samples.shift();
+        d.time=now;
+        const n=Math.trunc((y-d.y)/10);
+        if(n){d.y+=n*10;d.moved=true;step(n)}
+    }
     dial.onpointermove=e=>{
         const d=drag;
         if(!d||d.id!==e.pointerId)return;
-        const dt=Math.max(1,e.timeStamp-d.time);
-        d.v=dt>110?0:.35*d.v+.65*(d.prev-e.clientY)/Math.max(8,dt);
-        d.prev=e.clientY;d.time=e.timeStamp;
-        const n=Math.trunc((d.y-e.clientY)/10);
-        if(n){d.y-=n*10;d.moved=true;step(n)}
+        recordMotion(d,e);
     };
     function finish(e){
         const d=drag;
         if(!d||d.id!==e.pointerId)return;
         drag=null;
-        // 빠른 터치에만 최대 여섯 단계의 감속 이동을 적용한다.
-        if(e.type!=='pointerup'||!d.touch||!d.moved||reduce.matches||e.timeStamp-d.time>85||Math.abs(d.v)<.45){
+        // 정상적인 터치 종료에서만 관성을 계산한다. 멈춘 후 놓으면 관성이 없다.
+        const canGlide=e.type==='pointerup'&&d.touch&&!reduce.matches&&
+            e.timeStamp-d.time<=85;
+        if(e.type==='pointerup')recordMotion(d,e);
+        if(!canGlide||!d.moved){
             if(pending)commit();return;
         }
-        const extra=Math.sign(d.v)*Math.min(6,Math.round(Math.abs(d.v)*3));
+        const end=d.samples[d.samples.length-1],first=d.samples[0];
+        const velocity=(end.y-first.y)/Math.max(8,end.t-first.t);
+        // 이탈 속도(px/ms)에 비례하는 거리: 등감속 360ms의 이동량 / 10px.
+        // 이례적으로 큰 이벤트 속도만 제한하고 목표 BPM 전체 범위를 넘지 않는다.
+        const speed=Math.max(-3,Math.min(3,velocity));
+        const duration=360;
+        const extra=Math.round(speed*duration/2/10);
+        if(!extra){if(pending)commit();return}
         let done=0;
         const start=performance.now();
         function glide(now){
-            const t=Math.min(1,Math.max(0,(now-start)/230));
-            const next=Math.round(extra*(1-(1-t)**2));
-            if(next!==done){step(next-done);done=next}
+            const t=Math.min(1,Math.max(0,(now-start)/duration));
+            const next=Math.round(extra*(2*t-t*t));
+            if(next!==done){
+                const moved=step(next-done);done=next;
+                if(!moved){coast=0;if(pending)commit();return}
+            }
             if(t<1&&done!==extra)coast=requestAnimationFrame(glide);
             else{coast=0;if(pending)commit()}
         }

@@ -88,19 +88,19 @@
 #tempoSwitch img{position:absolute;inset:0;width:100%;height:100%;object-fit:contain}
 #tempoPointer{transform-origin:49% 85%;transform:rotate(-40deg);transition:transform .16s ease-out;clip-path:polygon(38% 100%,38% 74%,49% 70%,68% 45%,72% 50%,57% 89%,57% 100%)}
 #tempoFace{clip-path:polygon(0 0,100% 0,100% 100%,79% 100%,79% 47%,74% 42%,71% 39%,58% 34%,37% 41%,23% 65%,23% 100%,0 100%)}
-#tempoSource{width:2.95em}
-#tempoDial{width:3.3em;flex-direction:row;gap:.1em}
+#tempoSource{width:2.45em}
+#tempoDial{width:3.8em;flex-direction:row;gap:.22em}
 #tempoSource,#tempoDial{animation:tempoReveal .22s ease-out both}
 @keyframes tempoReveal{from{opacity:0}to{opacity:1}}
 #tempoDock b{font-size:1.21em;letter-spacing:-.045em}
-#tempoDock b.fraction{font-size:1.02em}
-#tempoDial .window{display:grid;place-items:center;position:relative;overflow:hidden;width:2.17em;height:100%;-webkit-mask-image:linear-gradient(transparent,#000 32%,#000 68%,transparent);mask-image:linear-gradient(transparent,#000 28%,#000 72%,transparent)}
+#tempoAbove,#tempoBelow{opacity:.52}
+#tempoDial .window{display:grid;place-items:center;position:relative;overflow:hidden;width:2.7em;height:100%;-webkit-mask-image:linear-gradient(transparent,#000 32%,#000 68%,transparent);mask-image:linear-gradient(transparent,#000 32%,#000 68%,transparent)}
 #tempoReel{position:absolute;display:grid;top:calc(50% - 2.07em);grid-template-rows:repeat(3,1.38em);text-align:center;width:100%;align-items:center}
 #tempoDial .arrows{font:600 .85em/1 system-ui}
 @media(prefers-reduced-motion:reduce){#tempoDock,#tempoPointer{transition:none}#tempoSource,#tempoDial{animation:none}}
 </style>
 <script defer src="js/bpm_engine.js?v=0803A"></script>
-<script defer src="js/mock_provider.js"></script><script defer src="js/review.js?v=07D3"></script><script defer src="js/player.js?safari=S2&amp;review=07D&amp;lists=0703f&amp;bpm=0803A3"></script>
+<script defer src="js/mock_provider.js"></script><script defer src="js/review.js?v=07D3"></script><script defer src="js/player.js?safari=S2&amp;review=07D&amp;lists=0703f&amp;bpm=0803A4"></script>
 <script defer src="js/playlist_preview.js?v=0703i"></script>
 <script defer src="js/my_playlists.js?v=0703i"></script>
 <script defer src="js/audio_rank_search.js?v=0702"></script>
