@@ -1,0 +1,24 @@
+<!doctype html>
+<html lang="ko"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>08-02C · BPM 재생 실험실</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#f5f3eb;color:#163d36;font:16px/1.55 system-ui,sans-serif}main{max-width:850px;margin:auto;padding:24px 14px}section,header{padding:clamp(16px,3vw,28px);background:white;border-radius:20px;margin:12px 0;box-shadow:0 3px 14px #203a3010}header{background:#103f36;color:white}small{color:#ffdb91;letter-spacing:2px}h1,h2,p{margin:0 0 10px}h1{font-size:27px}h2{font-size:19px}button,input{font:inherit;accent-color:#14634f;max-width:100%}button,input[type=number]{padding:10px 14px;border-radius:10px;border:1px solid #c7d8d1;background:#f3f8f6;color:inherit;min-height:46px}button{cursor:pointer;font-weight:600}button:hover{border-color:#14634f}button.primary,button[aria-pressed=true]{background:#14634f;color:white}button:disabled{opacity:.5}audio{width:100%;margin:16px 0 4px}.line{display:flex;flex-wrap:wrap;align-items:center;gap:9px;margin:10px 0}.line>*{flex:1 1 auto}label input[type=number]{display:block;width:100%}.form{display:grid;grid-template-columns:1fr 1fr;gap:12px}strong{font-size:28px;font-variant-numeric:tabular-nums}p,output{font-size:14px;overflow-wrap:anywhere}p{color:#50665f}input[type=range]{width:100%;margin:10px 0}table{width:100%;font-size:14px;border-collapse:collapse;text-align:right}td,th{padding:9px 3px;border-bottom:1px solid #dae6e0}th:first-child,td:first-child{text-align:left}output{display:block;color:#813648}input[type=checkbox]{width:20px;height:20px;vertical-align:middle}
+</style>
+<main>
+<header><small>CHRISTMAS PLAYER · 08-02C</small><h1>BPM 재생 실험실</h1>
+<input type="file" id="file" aria-label="로컬 음원 선택" accept="audio/*">
+<audio id="music" controls preload="metadata"></audio>
+<div id="track">기기에서 음원을 선택하세요. 파일은 전송되지 않습니다.</div></header>
+<section><h2>목표 BPM으로 재생</h2><p>원곡 BPM은 직접 입력하세요. 감속은 최대 10%, 가속은 최대 15%까지 허용합니다.</p>
+<form id="form"><div class="form"><label>원곡 BPM<input type="number" min="30" max="300" step="any" required placeholder="예: 150" id="original"></label><label>목표 BPM<input type="number" min="80" max="220" step="any" required value="160" id="target"></label></div>
+<div class="line"><button class="primary">보정 적용</button><button type="button" id="reset">원속도 복귀</button></div></form>
+<output id="plan"></output>
+<div class="line"><strong id="rate"></strong><label><input id="pitch" type="checkbox" checked> 음정 유지</label></div>
+<input id="slider" aria-label="수동 배속" type="range" min="900" max="1150" step="1" value="1000">
+<div class="line" id="buttons"></div><p id="support"></p></section>
+<section><h2>440 Hz 음정 검사</h2><p>현재 음원을 일시정지하고 별도 재생기로 7단계 배속을 검사합니다. 0.85배는 비교 검사용입니다. 약 15초 동안 이 탭을 열어 두세요. 검사음은 스피커로 출력되지 않습니다.</p>
+<div class="line"><button class="primary" id="run">검사 시작</button><button id="stop" disabled>중지</button></div>
+<output id="status" role="status">검사 대기 · 허용 오차 ±3 Hz</output>
+<table><thead><tr><th>배속</th><th>유지 (Hz)</th><th>해제 (Hz)</th><th>해제 기대값</th><th>판정</th></tr></thead><tbody id="rows"></tbody></table>
+<p>유지 시 기대값은 모두 440 Hz입니다. 이 검사는 브라우저 내부 신호를 측정합니다. 보컬과 악기의 음질은 직접 들어 보세요.</p></section>
+</main><script src="../frontend/ui_preview/js/bpm_engine.js"></script><script src="dev08_02c.js"></script></html>
