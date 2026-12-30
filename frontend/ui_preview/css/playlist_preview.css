@@ -183,3 +183,16 @@
 .my-playlists .saved-catalog>.my-list-form{background:#0002;margin:0;padding:.65em;box-sizing:border-box}
 .my-playlists .saved-catalog .my-list-actions{margin:0}
 .my-playlists .my-list-songs .list-entry{grid-template-columns:minmax(1.5em,auto) minmax(0,1fr)}
+
+/* 같은 도형을 방향에 따라 회전하고 숫자와 아이콘 사이 간격을 고정한다. */
+.pl-triangle{display:block;width:12px;height:12px;flex:none;color:var(--gold);pointer-events:none}
+.pl-left{transform:rotate(180deg)}
+#myPlaylistsBtn .pl-down{display:inline-block;vertical-align:middle;transform:rotate(90deg);margin-left:.15em}
+.list-line .pl-nav,.saved-row .pl-count{display:inline-flex;align-items:center;gap:.48em}
+.saved-row .pl-count{font-variant-numeric:tabular-nums;white-space:nowrap}
+.pl-count .pl-triangle{width:10px;height:10px;opacity:.86}
+.list-line .pl-nav{min-height:44px;border-radius:.6em;padding:0 .55em;margin-inline-start:-.55em}
+.list-line .pl-nav:hover,.list-line .pl-nav:active{background:rgba(216,193,139,.1);text-decoration:none}
+.pl-nav:focus-visible,.saved-row:focus-visible{outline:2px solid var(--gold);outline-offset:-2px}
+.saved-shelf>.list-line.pl-library-head{flex-direction:column;align-items:flex-start;gap:.35em}
+.saved-shelf>.list-line>strong{display:block;width:100%}

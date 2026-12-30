@@ -134,7 +134,7 @@ function installMyPlaylists(view,body){
     function frame(back){
         const ticket=++page;busy=false;
         const header=create('div','list-line');
-        if(back)header.append(playlistButton('‹ 저장된 플레이리스트','list-link',()=>{if(!busy)catalog()}));
+        if(back)header.append(playlistNav('저장된 플레이리스트',()=>{if(!busy)catalog()}));
         const msg=create('div','list-message');msg.setAttribute('role','status');
         const pane=create('div');
         root.replaceChildren(header,msg,pane);
@@ -157,7 +157,7 @@ function installMyPlaylists(view,body){
             f.msg.textContent=notice||(!data.length?'저장한 재생목록이 없습니다.':'');
             for(const item of data){
                 const row=playlistButton('','saved-row',()=>detail(item.id));
-                row.append(create('span','',item.name),create('span','',item.count+'곡  ›'));
+                row.append(create('span','',item.name),playlistCount(item.count+'곡'));
                 const line=create('div','playlist-library-row');
                 const menu=create('div','my-list-form');
                 menu.hidden=true;

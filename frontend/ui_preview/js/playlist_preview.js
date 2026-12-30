@@ -96,12 +96,14 @@ function installPlaylistPreview(view, body) {
     let saving = false;
     function openStatus(id, notice) {
         if (!listPanel.isConnected || !modal.open) return;
+        // 신청 현황을 거쳐 돌아올 때 입력한 주소만 복원하고 자동 조회하지 않는다.
+        view.playlistOrigin={url:input.value};
         removeTabs();
         view.openPanel('requests');
         if (id) view.playlistStatus?.showDetail(id,notice);
         $('modalClose').focus({preventScroll:true});
     }
-    const library = button('신청 현황 ›','list-link',()=>openStatus());
+    const library = playlistNav('신청 현황',()=>openStatus(),'right');
     const heading = create('div','list-line');
     heading.append(label,library);
     listPanel.append(heading,form,hint,message,output);
@@ -355,6 +357,34 @@ function installPlaylistPreview(view, body) {
     modal.addEventListener('close', removeTabs);
 }
 
+// 글꼴과 관계없이 같은 윤곽을 유지하는 둥근 모서리 삼각형이다.
+function playlistTriangle(direction){
+    const ns='http://www.w3.org/2000/svg';
+    const svg=document.createElementNS(ns,'svg');
+    svg.setAttribute('viewBox','0 0 16 16');
+    svg.setAttribute('class','pl-triangle pl-'+direction);
+    svg.setAttribute('aria-hidden','true');
+    svg.setAttribute('focusable','false');
+    const path=document.createElementNS(ns,'path');
+    path.setAttribute('d','M4 3.25Q4 1.7 5.35 2.5L12.8 7.15Q14.1 8 12.8 8.85L5.35 13.5Q4 14.3 4 12.75Z');
+    path.setAttribute('fill','currentColor');
+    svg.append(path);
+    return svg;
+}
+function playlistNav(label,action,direction='left'){
+    const button=playlistButton('','list-link pl-nav',action);
+    const text=create('span','',label);
+    const icon=playlistTriangle(direction);
+    if(direction==='left')button.append(icon,text);
+    else button.append(text,icon);
+    return button;
+}
+function playlistCount(label){
+    const count=create('span','pl-count',label);
+    count.append(playlistTriangle('right'));
+    return count;
+}
+
 function playlistButton(text, cls, action) {
     const control = create('button', cls, text);
     control.type = 'button';
@@ -414,6 +444,17 @@ function installPlaylistStatus(view, body) {
     if (view.playlistStatus?.shelf.isConnected) return view.playlistStatus.singles;
     view.playlistStatus?.dispose();
     const modal=$('modal'), button=playlistButton, request=playlistRequest;
+    const origin=view.playlistOrigin;
+    view.playlistOrigin=null;
+    function returnToOrigin(){
+        if(!origin){modal.close();return}
+        view.openPanel('add');
+        const tab=$('playlistAddTab');
+        tab?.click();
+        const field=$('playlistUrl');
+        if(field)field.value=origin.url;
+        tab?.focus({preventScroll:true});
+    }
     const shelf=create('section','list-preview saved-shelf');
     const individual=create('section','list-individual');
     const singles=create('div');
@@ -434,7 +475,9 @@ function installPlaylistStatus(view, body) {
         modal.scrollTop=0;
         individual.hidden=detail;
         const header=create('div','list-line');
-        header.append(detail ? button('‹ 전체 보기','list-link',showLibrary) : create('strong','','저장 목록'));
+        header.append(detail ? playlistNav('전체 보기',showLibrary)
+            : playlistNav(origin?'리스트 추가':'플레이어로 돌아가기',returnToOrigin));
+        if(!detail){header.classList.add('pl-library-head');header.append(create('strong','','저장 목록'));}
         const alert=create('div','list-message');
         alert.setAttribute('role','status');
         alert.textContent='불러오는 중…';
@@ -464,7 +507,7 @@ function installPlaylistStatus(view, body) {
                         const progress=(item.total-pending-review)+'/'+item.total;
                         const label=item.active?'가져오는 중 '+progress:pending?'일시정지 '+progress:
                             review?'중복 확인 '+review:item.failed?'확인 필요 '+item.failed:item.ready+'곡'+(item.cancelled?' · 취소 '+item.cancelled:'');
-                        row.append(create('span','',item.name),create('span','',label+'  ›'));
+                        row.append(create('span','',item.name),playlistCount(label));
                         fragment.append(row);
                     }
                     pane.replaceChildren(fragment);
