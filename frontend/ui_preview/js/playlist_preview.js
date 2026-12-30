@@ -540,9 +540,34 @@ function installPlaylistStatus(view, body) {
         function chooseDestination(name) {
             if(writing||page!==ticket)return;
             writing=true;clearTimeout(timer);
-            showPlaylistDestination(view,actions,{source:'import',source_id:id},name,
+            info.textContent='';
+            showPlaylistDestination(actions,{source:'import',source_id:id},name,
                 message=>{if(page===ticket){notice=message;writing=false;last='';update()}},
-                ()=>{if(page===ticket){writing=false;last='';update()}});
+                ()=>{if(page===ticket){writing=false;last='';update()}},
+                ()=>{if(page===ticket){writing=false;chooseTarget()}});
+        }
+        // 신청 목록에서 대기열만 변경하고 저장된 플레이리스트는 유지한다.
+        async function sendToQueue(mode){
+            if(writing||page!==ticket)return;
+            if(mode==='replace'&&!window.confirm('다음 트랙을 「'+name.textContent+'」 구성으로 교체할까요? 저장된 플레이리스트는 유지됩니다.'))return;
+            writing=true;
+            clearTimeout(timer);
+            const controls=actions.querySelectorAll('button');
+            controls.forEach(el=>el.disabled=true);
+            alert.textContent='다음 트랙에 반영하는 중…';
+            try{
+                const result=await myPlaylistTransfer(view,{source:'import',source_id:id},mode);
+                notice=mode==='replace'?'다음 트랙을 '+result.count+'곡으로 교체했습니다.':result.added+'곡을 다음 트랙에 추가했습니다.';
+                if(result.skipped)notice+=' 중복 또는 재생 불가 '+result.skipped+'곡 제외.';
+                if(result.refreshPending)notice+=' 화면을 다시 조회합니다.';
+            }catch(error){notice=error.message}
+            finally{
+                writing=false;
+                if(page===ticket){
+                    alert.textContent=notice;
+                    controls.forEach(el=>el.disabled=false);
+                }
+            }
         }
         async function action(path) {
             if (writing || ticket!==page) return;
@@ -601,14 +626,16 @@ function installPlaylistStatus(view, body) {
                 actions.append(button('이어서 가져오기','list-save',()=>action('resume')));
             } else {
                 if (ready && !tally.review && !tally.working) {
-                    actions.append(button('목록 합치기','list-soft merge-open',chooseTarget),
-                        button('재생목록에 추가','list-save',()=>chooseDestination(data.name)));
+                    actions.append(button('플레이리스트 저장','list-soft',()=>chooseDestination(data.name)),
+                        button('다음 트랙에 추가','list-soft',()=>sendToQueue('append')),
+                        button('다음 트랙으로 교체','list-save',()=>sendToQueue('replace')));
                 }
             }
             info.textContent=data.active ? '창을 닫아도 계속 처리합니다. 일시정지는 현재 곡 처리 후 적용됩니다.'
                 : tally.review ? '중복 확인을 눌러 같은 녹음인지 확인해 주세요.'
                 : tally.queued ? '남은 곡은 이어서 가져올 수 있습니다.'
-                : ready+'곡 저장됨 · 재생목록에 직접 추가할 수 있습니다.';
+                : tally.working ? '곡을 처리하고 있습니다.'
+                : ready ? ready+'곡 준비 완료 · 다음 트랙에 담거나 플레이리스트로 저장할 수 있습니다.' : '재생 가능한 곡이 없습니다.';
         }
         async function update() {
             if (page!==ticket || !modal.open || !shelf.isConnected || writing) return;

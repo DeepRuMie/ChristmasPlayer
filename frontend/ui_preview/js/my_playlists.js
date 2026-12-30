@@ -60,14 +60,15 @@ async function myPlaylistTransfer(view,source,mode){
     }finally{view.panelWriteBusy=false;view.scheduleStatusRefresh?.(true,0)}
 }
 
-// 신청 현황과 내 재생목록 상세에서 동일한 추가 선택지를 사용한다.
-function showPlaylistDestination(view,host,source,name,onDone,onCancel){
+// 신청 현황에서 추가할 위치를 선택한다.
+function showPlaylistDestination(host,source,name,onDone,onCancel,onImportMerge){
     const box=create('div','my-list-form');
     const message=create('div','list-message');message.setAttribute('role','status');
-    const mode=myPlaylistSelect('추가할 위치 선택',[
-        ['append','다음 트랙에 추가'],['replace','다음 트랙으로 교체'],
-        ['new','새 재생목록 만들기'],['merge','기존 재생목록에 추가']
+    const mode=myPlaylistSelect('저장 방식 선택',[
+        ['new','새 플레이리스트로 저장'],['merge','기존 플레이리스트에 합치기'],
+        ['history','다른 신청 목록에 합치기']
     ]);
+    mode.value='new';
     const input=myPlaylistInput(myPlaylistNameSuggestion(name));
     const target=myPlaylistSelect('재생목록 선택',[]);
     const help=create('div','list-hint');
@@ -77,17 +78,11 @@ function showPlaylistDestination(view,host,source,name,onDone,onCancel){
     const apply=playlistButton('확인','list-save',async()=>{
         if(apply.disabled||busy)return;
         const choice=mode.value;
-        if(choice==='replace'&&!window.confirm('다음 트랙의 구성을 교체합니다. 현재 재생곡과 보관 음원은 유지됩니다. 진행하시겠습니까?'))return;
+        if(choice==='history'){onImportMerge();return}
         busy=true;render();
         try{
             let result,notice;
-            if(choice==='append'||choice==='replace'){
-                result=await myPlaylistTransfer(view,source,choice);
-                notice=choice==='replace'?'다음 트랙 '+result.count+'곡으로 교체했습니다.':
-                    result.added+'곡을 다음 트랙에 추가했습니다.';
-                if(result.skipped)notice+=' 중복 또는 재생 불가 '+result.skipped+'곡 제외.';
-                if(result.refreshPending)notice+=' 화면을 다시 조회합니다.';
-            }else if(choice==='new'){
+            if(choice==='new'){
                 result=await myPlaylistRequest('',{...source,name:input.value.trim()});
                 notice='「'+result.name+'」 '+result.count+'곡을 저장했습니다.';
             }else{
@@ -105,10 +100,10 @@ function showPlaylistDestination(view,host,source,name,onDone,onCancel){
         mode.disabled=input.disabled=target.disabled=back.disabled=busy;
         apply.disabled=busy||!choice||(choice==='new'&&!input.value.trim())||
             (choice==='merge'&&(loading||!target.value));
-        help.textContent=choice==='replace'?'현재 재생곡은 끝까지 유지됩니다. 다음 곡 목록과 순환 순서를 갱신합니다.':
-            choice==='append'?'기존 대기곡을 유지하고 중복 없이 추가합니다.':
-            choice==='new'?'독립 목록으로 저장합니다. 다음 트랙은 변경되지 않습니다.':
-            choice==='merge'?'선택된 목록에 중복 없이 추가합니다. 원본은 유지됩니다.':'';
+        apply.textContent=choice==='history'?'신청 목록 선택':choice==='new'?'저장':'합치기';
+        help.textContent=choice==='history'?'신청 현황의 다른 목록에 합칩니다. 저장된 플레이리스트는 변경되지 않습니다.':
+            choice==='new'?'다음 트랙을 바꾸지 않고 별도로 저장합니다.':
+            choice==='merge'?(loading?'불러오는 중…':lists.length?'중복 곡은 제외하고 원본은 유지합니다.':'선택할 플레이리스트가 없습니다.'):'';
     }
     mode.onchange=target.onchange=input.oninput=render;
     input.onkeydown=e=>{if(e.key==='Enter'){e.preventDefault();apply.click()}};
@@ -123,6 +118,7 @@ function showPlaylistDestination(view,host,source,name,onDone,onCancel){
 }
 
 function installMyPlaylists(view,body){
+    $('modalTitle').textContent='저장된 플레이리스트';
     if(view.myPlaylistsPanel?.root.isConnected)return;
     view.myPlaylistsPanel?.dispose();
     const modal=$('modal'),root=create('section','list-preview my-playlists');
@@ -138,7 +134,7 @@ function installMyPlaylists(view,body){
     function frame(back){
         const ticket=++page;busy=false;
         const header=create('div','list-line');
-        if(back)header.append(playlistButton('‹ 내 재생목록','list-link',()=>catalog()));
+        if(back)header.append(playlistButton('‹ 저장된 플레이리스트','list-link',()=>{if(!busy)catalog()}));
         const msg=create('div','list-message');msg.setAttribute('role','status');
         const pane=create('div');
         root.replaceChildren(header,msg,pane);
@@ -152,8 +148,8 @@ function installMyPlaylists(view,body){
     function catalog(notice=''){
         const f=frame(false);f.msg.textContent=notice||'불러오는 중…';
         buttons(f.header,[
-            ['새 목록','list-soft',()=>newList('empty')],
-            ['현재 구성 저장','list-save',()=>newList('queue')]
+            ['빈 목록 만들기','list-soft',()=>newList('empty')],
+            ['다음 트랙 저장','list-save',()=>newList('queue')]
         ]);
         const shelf=create('div','saved-catalog');f.pane.append(shelf);
         myPlaylistRequest().then(data=>{
@@ -162,7 +158,48 @@ function installMyPlaylists(view,body){
             for(const item of data){
                 const row=playlistButton('','saved-row',()=>detail(item.id));
                 row.append(create('span','',item.name),create('span','',item.count+'곡  ›'));
-                shelf.append(row);
+                const line=create('div','playlist-library-row');
+                const menu=create('div','my-list-form');
+                menu.hidden=true;
+                const more=playlistButton('⋯','playlist-more',()=>{
+                    const open=menu.hidden;
+                    for(const other of shelf.querySelectorAll('.my-list-form'))other.hidden=true;
+                    for(const b of shelf.querySelectorAll('.playlist-more'))b.setAttribute('aria-expanded','false');
+                    menu.hidden=!open;
+                    more.setAttribute('aria-expanded',String(open));
+                    if(open)menu.scrollIntoView({block:'nearest'});
+                });
+                more.setAttribute('aria-label',item.name+' 관리');
+                more.setAttribute('aria-expanded','false');
+                const input=myPlaylistInput(item.name);
+                const form=create('div','my-list-form');
+                form.hidden=true;
+                async function change(action,body,notice){
+                    if(busy||!f.live())return;
+                    busy=true;
+                    const controls=[...root.querySelectorAll('button,input')];
+                    controls.forEach(el=>el.disabled=true);
+                    try{
+                        await myPlaylistRequest('/'+item.id+'/'+action,{...body,revision:item.revision});
+                        if(f.live())catalog(notice);
+                    }catch(err){if(f.live())catalog(err.message)}
+                    finally{if(f.live()){busy=false;controls.forEach(el=>el.disabled=false)}}
+                }
+                form.append(input,playlistButton('이름 저장','list-save',()=>{
+                    if(input.value.trim())change('rename',{name:input.value.trim()},'이름을 변경했습니다.');
+                }));
+                buttons(menu,[
+                    ['이름 변경','list-soft',()=>{form.hidden=!form.hidden;if(!form.hidden)input.focus()}],
+                    ['현재 구성으로 덮어쓰기','list-soft',()=>{
+                        if(window.confirm('「'+item.name+'」 '+item.count+'곡을 현재 다음 트랙 구성으로 덮어쓸까요? 기존 구성은 사라집니다.'))change('overwrite',{source:'queue'},'다음 트랙 구성을 저장했습니다.');
+                    }],
+                    ['목록 삭제','list-link',()=>{
+                        if(window.confirm('「'+item.name+'」 목록만 삭제할까요? 음원과 다음 트랙은 유지됩니다.'))change('delete',{},'목록을 삭제했습니다.');
+                    }]
+                ]);
+                menu.append(form);
+                line.append(row,more);
+                shelf.append(line,menu);
             }
         }).catch(err=>{if(f.live())f.msg.textContent=err.message});
     }
@@ -187,57 +224,43 @@ function installMyPlaylists(view,body){
             if(!f.live())return;
             if(saved && (data.id!==saved.id || data.name!==saved.name || data.count!==saved.count ||
                 data.items.some((item,i)=>item.song_id!==saved.items[i]?.song_id))){
-                f.msg.textContent='저장 직후 목록이 변경되었습니다. 내 재생목록에서 다시 확인해 주세요.';
+                f.msg.textContent='저장 직후 목록이 변경되었습니다. 저장된 플레이리스트에서 다시 확인해 주세요.';
                 return;
             }
             f.msg.textContent=notice;
             const title=create('h4','my-list-title',data.name);
             const total=create('div','list-hint',data.count+'곡');
             const list=create('ol','list-songs my-list-songs');
-            const ids=data.items.map(r=>r.song_id);
-            async function mutate(path,payload,success='변경했습니다.'){
-                if(busy)return;
-                busy=true;f.pane.querySelectorAll('button,input,select').forEach(el=>el.disabled=true);
+            async function transfer(mode){
+                if(busy||!f.live())return;
+                if(mode==='replace'&&!window.confirm('다음 트랙을 「'+data.name+'」 구성으로 교체할까요? 저장된 목록은 유지됩니다.'))return;
+                busy=true;
+                const controls=root.querySelectorAll('button');
+                controls.forEach(el=>el.disabled=true);
                 try{
-                    await myPlaylistRequest('/'+id+'/'+path,{...payload,revision:data.revision});
-                    if(f.live())path==='delete'?catalog('재생목록을 삭제했습니다.'):detail(id,success);
-                }catch(err){if(f.live())detail(id,err.message)}
-                finally{if(f.live())busy=false}
-            }
-            function edit(i,step){
-                const order=ids.slice();
-                if(step===0)order.splice(i,1);
-                else [order[i],order[i+step]]=[order[i+step],order[i]];
-                mutate('edit',{song_ids:order});
+                    const result=await myPlaylistTransfer(view,{source:'saved',source_id:id},mode);
+                    if(!f.live())return;
+                    let status=mode==='replace'?'다음 트랙을 '+result.count+'곡으로 교체했습니다.':result.added+'곡을 다음 트랙에 추가했습니다.';
+                    if(result.skipped)status+=' 중복 또는 재생 불가 '+result.skipped+'곡 제외.';
+                    if(result.refreshPending)status+=' 화면을 다시 조회합니다.';
+                    f.msg.textContent=status;
+                }catch(err){if(f.live())f.msg.textContent=err.message}
+                finally{if(f.live()){busy=false;controls.forEach(el=>el.disabled=false)}}
             }
             data.items.forEach((track,i)=>{
                 const row=create('li','list-entry');
                 const song=create('div','list-track');
                 song.append(create('div','list-name',track.title),create('div','list-artist',track.artist));
-                const controls=create('div','my-list-track-actions');
-                for(const [symbol,desc,step,disabled] of [['↑','위로',-1,i===0],['↓','아래로',1,i===ids.length-1],['×','목록에서 제거',0,false]]){
-                    const b=playlistButton(symbol,'list-link',()=>edit(i,step));b.setAttribute('aria-label',track.title+' '+desc);b.disabled=disabled;controls.append(b);
-                }
-                row.append(create('span','list-number',String(i+1)),song,controls);list.append(row);
+                row.append(create('span','list-number',String(i+1)),song);
+                list.append(row);
             });
-            f.pane.append(title,total,list);
-            if(!ids.length)f.pane.append(create('div','list-hint','신청 현황에서 이 재생목록으로 곡을 추가할 수 있습니다.'));
-            const rename=myPlaylistInput(data.name);
-            const renameBox=create('div','my-list-form');renameBox.hidden=true;
-            renameBox.append(rename,playlistButton('이름 저장','list-save',()=>mutate('rename',{name:rename.value.trim()})));
-            f.pane.append(renameBox);
-            buttons(f.pane,[
-                ['이름 변경','list-soft',()=>{renameBox.hidden=!renameBox.hidden;if(!renameBox.hidden)rename.focus()}],
-                ['현재 구성으로 덮어쓰기','list-soft',()=>{if(window.confirm('저장된 목록을 현재 재생목록 구성으로 바꾸시겠습니까?'))mutate('overwrite',{source:'queue'})}],
-                ['목록 삭제','list-link',()=>{if(window.confirm('이 재생목록만 삭제하시겠습니까? 음원과 다음 트랙은 유지됩니다.'))mutate('delete',{})}]
+            f.pane.append(title,total);
+            if(data.count)buttons(f.pane,[
+                ['다음 트랙으로 교체','list-save',()=>transfer('replace')],
+                ['다음 트랙에 추가','list-soft',()=>transfer('append')]
             ]);
-            if(ids.length)buttons(f.pane,[
-                ['재생목록에 추가','list-save',()=>{
-                    if(busy)return;
-                    showPlaylistDestination(view,f.pane,{source:'saved',source_id:id},data.name,
-                        result=>detail(id,result),()=>detail(id));
-                }]
-            ]);
+            else f.pane.append(create('div','list-hint','빈 목록입니다. 신청 현황에서 곡을 추가할 수 있습니다.'));
+            f.pane.append(list);
         }).catch(err=>{if(f.live())f.msg.textContent=err.message});
     }
     queueMicrotask(()=>catalog());

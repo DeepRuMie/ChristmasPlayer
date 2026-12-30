@@ -174,3 +174,12 @@
     #myPlaylistsBtn{min-height:32px}
     .my-list-actions .list-soft,.my-list-actions .list-save{font-size:.88em;min-height:2.7em}
 }
+
+/* 저장 목록의 관리 메뉴와 읽기 전용 수록곡 */
+.playlist-library-row{display:flex;align-items:center;border-top:1px solid #ffffff20}
+.playlist-library-row .saved-row{flex:1;min-width:0;border:0}
+.playlist-more{flex:none;min-width:44px;min-height:44px;color:var(--gold);font-size:1.35em}
+.playlist-more[aria-expanded=true]{background:#ffffff14;border-radius:.45em}
+.my-playlists .saved-catalog>.my-list-form{background:#0002;margin:0;padding:.65em;box-sizing:border-box}
+.my-playlists .saved-catalog .my-list-actions{margin:0}
+.my-playlists .my-list-songs .list-entry{grid-template-columns:minmax(1.5em,auto) minmax(0,1fr)}
