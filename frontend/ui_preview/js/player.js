@@ -2825,86 +2825,163 @@ const highlightStartLateLimit=plan=>Math.min(HIGHLIGHT_HARD_DRIFT,plan.length/2)
 const highlightHandoffMin=(plan,nextRange)=>Math.max(plan.inStart,nextRange.start-.25,
     plan.inEnd-Math.max(.25,Math.min(HIGHLIGHT_HARD_DRIFT,plan.length/2)));
 
-// 원곡 세션에만 배속을 적용하고 목표값은 현재 탭에서 유지한다.
+// 표시와 배속 적용을 분리한다. 조작 중에는 목표값만 갱신한다.
 function bindOriginalTempo(view){
     const dock=$('tempoDock'),toggle=$('tempoSwitch'),dial=$('tempoDial');
     if(!dock||typeof ChristmasBpmEngine==='undefined')return;
-    const info=dock.parentElement, engine=ChristmasBpmEngine;
-    let enabled=false,target=null,drag=null,previous=null,reference=null;
+    const info=dock.parentElement,engine=ChristmasBpmEngine,source=$('tempoDetail');
+    const reduce=matchMedia('(prefers-reduced-motion: reduce)');
     const clamp=n=>Math.min(220,Math.max(80,Math.round(n)));
+    let enabled=false,active=false,target=null,reference=null,session,track;
+    let shown=null,drag=null,frame=0,coast=0,timer=0,pending=false,sum=0,last=0;
+    function paint(){
+        frame=0;
+        if(!active)return;
+        const value=target??160;
+        if(shown!==value){
+            const direction=Math.sign(value-shown);
+            const reel=$('tempoReel');
+            $('tempoAbove').textContent=value>80?value-1:'';
+            $('tempoNumber').textContent=value;
+            $('tempoBelow').textContent=value<220?value+1:'';
+            reel.getAnimations?.().forEach(a=>a.cancel());
+            if(shown!==null&&!reduce.matches&&reel.animate){
+                reel.animate([{transform:'translateY('+direction*33.333+'%)'},{transform:'translateY(0)'}],
+                    {duration:145,easing:'cubic-bezier(.2,.65,.26,1)'});
+            }
+            shown=value;
+            dial.setAttribute('aria-valuenow',value);
+            dial.setAttribute('aria-valuetext','목표 '+value+' BPM');
+            dial.title='목표 '+value+' BPM · 휠 또는 위아래 드래그';
+        }
+        // 엔진이 선택한 박자 기준에서 감속과 가속을 각각 반원 절반에 대응시킨다.
+        const rate=engine.plan(reference,value,{enabled:true}).rate;
+        const span=rate<1?1-engine.limits.minRate:engine.limits.maxRate-1;
+        $('tempoPointer').style.transform='rotate('+(-40+90*(rate-1)/span)+'deg)';
+    }
+    function commit(){
+        clearTimeout(timer);timer=0;pending=false;
+        if(!active||!session||session!==view.session||session.mode!=='C'||session.terminal||session.audio.ended)return;
+        const audio=session.audio;
+        const key=['preservesPitch','webkitPreservesPitch','mozPreservesPitch'].find(k=>k in audio);
+        const rate=engine.plan(reference,target??160,{enabled:true}).rate;
+        try{
+            if(!key)throw Error();
+            if(!audio[key])audio[key]=true;
+            if(!audio[key])throw Error();
+            if(Math.abs(audio.playbackRate-rate)>1e-7)audio.playbackRate=rate;
+            session.tempoManaged=true;
+        }catch{
+            audio.playbackRate=1;
+            dial.title+=' · 원속도 유지';
+            $('tempoPointer').style.transform='rotate(-40deg)';
+        }
+    }
+    function stopMotion(){
+        cancelAnimationFrame(coast);coast=0;
+        clearTimeout(timer);timer=0;
+        drag=null;
+    }
     function sync(){
-        const s=view.session,track=s?.highlightTrack??view.state().current;
-        const visible=view.mode==='C';
-        const original=s?.mode==='C';
-        const active=visible&&enabled;
+        const s=view.session,t=s?.highlightTrack??view.state().current;
+        const visible=view.mode==='C',open=visible&&enabled;
+        const changed=session!==s||track!==t;
         dock.hidden=!visible;
         info.classList.toggle('tempoVisible',visible);
-        info.classList.toggle('tempoOpen',active);
-        dial.hidden=!active;
-        $('tempoSource').hidden=!active;
-        toggle.setAttribute('aria-pressed',String(active));
-        if(!active)drag=null;
-        if(original&&(!active)&&s.tempoManaged){
-            s.audio.playbackRate=1;s.tempoManaged=false;
+        info.classList.toggle('tempoOpen',open);
+        dial.hidden=$('tempoSource').hidden=!open;
+        toggle.setAttribute('aria-pressed',String(open));
+        if(!open||changed){
+            stopMotion();cancelAnimationFrame(frame);frame=0;pending=false;sum=0;
         }
-        if(!active)return;
-        if(track!==previous||s!==sync.last){
-            reference=track?engine.analyze(track,'C',s?.audio.duration??track.audio?.duration).referenceBpm:null;
-            previous=track;sync.last=s;
-        }
-        if(target===null&&reference&&(!s||original))target=clamp(reference);
-        const value=target??160;
-        // 원곡 수치는 배속과 박자 환산을 적용하기 전의 분석값이다.
-        const source=reference?Number(reference.toFixed(1)):'—';
-        let status=reference?'':' · 분석 없음';
-        if(original){
-            const a=s.audio;
-            const key=['preservesPitch','webkitPreservesPitch','mozPreservesPitch'].find(k=>k in a);
-            const p=engine.plan(reference,value,{enabled:true});
-            try{
-                if(!key)throw Error();
-                a[key]=true;
-                if(!a[key])throw Error();
-                if(Math.abs(a.playbackRate-p.rate)>1e-7)a.playbackRate=p.rate;
-                s.tempoManaged=true;
-            }catch{
-                a.playbackRate=1;status=' · 원속도 유지';
+        const opening=open&&!active;
+        active=open;
+        if(!open){
+            shown=null;
+            $('tempoPointer').style.transform='rotate(-40deg)';
+            if(s?.mode==='C'&&s.tempoManaged){
+                s.audio.playbackRate=1;s.tempoManaged=false;
             }
+            return;
         }
-        $('tempoNumber').textContent=value;
-        $('tempoDetail').textContent=source;
-        dial.setAttribute('aria-valuenow',String(value));
-        dial.setAttribute('aria-valuetext','목표 '+value+' BPM'+status);
-        dial.title='목표 '+value+' BPM'+status+' · 휠 또는 위아래 드래그';
+        if(!changed&&!opening)return;
+        session=s;track=t;
+        reference=t?engine.analyze(t,'C',s?.audio.duration??t.audio?.duration).referenceBpm:null;
+        if(target===null&&reference&&(!s||s.mode==='C'))target=clamp(reference);
+        source.textContent=reference?Number(reference.toFixed(1)):'—';
+        source.classList.toggle('fraction',source.textContent.length>4);
+        $('tempoSource').title=reference?'원곡 '+source.textContent+' BPM':'원곡 BPM 분석 없음';
+        paint();commit();
     }
     view.syncTempo=sync;
-    const step=n=>{if(enabled&&!dial.hidden){target=clamp((target??160)+n);sync()}};
+    function step(n){
+        const next=clamp((target??160)+n);
+        if(!active||next===(target??160))return false;
+        target=next;pending=true;
+        if(!frame)frame=requestAnimationFrame(paint);
+        return true;
+    }
+    function settle(){
+        clearTimeout(timer);
+        if(pending)timer=setTimeout(commit,130);
+    }
     toggle.onclick=()=>{enabled=!enabled;sync()};
     dock.addEventListener('keydown',e=>{
         if(e.key===' ')e.stopPropagation();
-        if(!enabled||!['ArrowUp','ArrowDown'].includes(e.key))return;
-        e.preventDefault();e.stopPropagation();step(e.key==='ArrowUp'?1:-1);
-    });
-    let sum=0,last=0;
-    dock.addEventListener('wheel',e=>{
-        if(!enabled||e.ctrlKey||!e.deltaY)return;
+        if(!active||!['ArrowUp','ArrowDown'].includes(e.key))return;
         e.preventDefault();e.stopPropagation();
+        stopMotion();step(e.key==='ArrowUp'?1:-1);settle();
+    });
+    dock.addEventListener('wheel',e=>{
+        if(!active||e.ctrlKey||!e.deltaY)return;
+        e.preventDefault();e.stopPropagation();
+        stopMotion();
         if(e.timeStamp-last>180||sum*e.deltaY<0)sum=0;
         last=e.timeStamp;sum+=e.deltaMode?Math.sign(e.deltaY)*40:e.deltaY;
         if(Math.abs(sum)>=35){step(-Math.sign(sum));sum=0}
+        settle();
     },{passive:false});
     dial.onpointerdown=e=>{
-        if(!e.isPrimary||e.button!==0)return;
-        dial.setPointerCapture(e.pointerId);drag={id:e.pointerId,y:e.clientY};
+        if(!active||!e.isPrimary||e.button!==0)return;
+        stopMotion();dial.setPointerCapture(e.pointerId);
+        drag={id:e.pointerId,y:e.clientY,prev:e.clientY,time:e.timeStamp,v:0,touch:e.pointerType==='touch',moved:false};
     };
     dial.onpointermove=e=>{
-        if(!drag||drag.id!==e.pointerId)return;
-        const n=Math.trunc((drag.y-e.clientY)/10);
-        if(n){drag.y-=n*10;step(n)}
+        const d=drag;
+        if(!d||d.id!==e.pointerId)return;
+        const dt=Math.max(1,e.timeStamp-d.time);
+        d.v=dt>110?0:.35*d.v+.65*(d.prev-e.clientY)/Math.max(8,dt);
+        d.prev=e.clientY;d.time=e.timeStamp;
+        const n=Math.trunc((d.y-e.clientY)/10);
+        if(n){d.y-=n*10;d.moved=true;step(n)}
     };
-    dial.onpointerup=dial.onpointercancel=dial.onlostpointercapture=()=>{drag=null};
+    function finish(e){
+        const d=drag;
+        if(!d||d.id!==e.pointerId)return;
+        drag=null;
+        // 빠른 터치에만 최대 여섯 단계의 감속 이동을 적용한다.
+        if(e.type!=='pointerup'||!d.touch||!d.moved||reduce.matches||e.timeStamp-d.time>85||Math.abs(d.v)<.45){
+            if(pending)commit();return;
+        }
+        const extra=Math.sign(d.v)*Math.min(6,Math.round(Math.abs(d.v)*3));
+        let done=0;
+        const start=performance.now();
+        function glide(now){
+            const t=Math.min(1,Math.max(0,(now-start)/230));
+            const next=Math.round(extra*(1-(1-t)**2));
+            if(next!==done){step(next-done);done=next}
+            if(t<1&&done!==extra)coast=requestAnimationFrame(glide);
+            else{coast=0;if(pending)commit()}
+        }
+        coast=requestAnimationFrame(glide);
+    }
+    dial.onpointerup=dial.onpointercancel=dial.onlostpointercapture=finish;
+    document.addEventListener('visibilitychange',()=>{
+        if(document.hidden){stopMotion();if(pending)commit()}
+    });
     sync();
 }
+
 
 class ChristmasPlayerAudioView extends ChristmasPlayerVisualView {
     attachAudio(prepared,track,options={}){
