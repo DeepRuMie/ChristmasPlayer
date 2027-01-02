@@ -2915,7 +2915,9 @@ function bindOriginalTempo(view){
         }
         if(!changed&&!opening)return;
         session=s;track=t;
-        reference=t?engine.analyze(t,'C',s?.audio.duration??t.audio?.duration).referenceBpm:null;
+        const analyzed=t?engine.analyze(t,'C',s?.audio.duration??t.audio?.duration).referenceBpm:null;
+        // 반올림 전 분석값으로 곡마다 한 번 환산한다. 목표값을 바꿔도 박자 기준은 고정한다.
+        reference=analyzed!=null&&analyzed<=105?analyzed*2:analyzed;
         // 기본 조절 범위는 80~220이다. 예외 원곡과 이미 설정한 목표는 범위에 포함한다.
         const original=reference?Math.round(reference):null;
         minTarget=Math.min(80,original??80,target??80);
