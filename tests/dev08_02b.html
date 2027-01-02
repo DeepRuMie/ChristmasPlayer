@@ -1,6 +1,6 @@
-<!doctype html><html lang="ko"><meta charset="utf-8"><title>08-02B 계산 검증 · 비대칭 허용 범위</title>
+<!doctype html><html lang="ko"><meta charset="utf-8"><title>08-02B 계산 검증 · ±20% 허용 범위</title>
 <style>body{max-width:720px;margin:8vh auto;padding:20px;font:17px/1.7 system-ui;color:#15392d}pre{white-space:pre-wrap;background:#edf5f0;padding:20px}input{max-width:100%}</style>
-<h1>08-02B 계산 검증 · 비대칭 허용 범위</h1><pre id="result">실행 대기</pre>
+<h1>08-02B 계산 검증 · ±20% 허용 범위</h1><pre id="result">실행 대기</pre>
 <label>선택 사항 · 08-02A 보고서로 배속 계산 비교<br><input type="file" id="audit" accept=".json"></label><pre id="report">파일을 선택하면 이 브라우저에서만 비교합니다.</pre>
 <script src="../frontend/ui_preview/js/bpm_engine.js"></script>
 <script>
@@ -20,21 +20,21 @@ try {
         const x=engine.evaluate(track,mode,160,on);
         check(x.intervalCount===(mode==='C'?80:40),mode+' 구간');
         check(x.referenceBpm===120 && x.quality==='stable_corroborated',mode+' 판별');
-        check(x.rate===1.15 && Math.abs(x.achievedBpm-138)<1e-9 && x.status==='partial',mode+' 상한');
+        check(x.rate===1.20 && Math.abs(x.achievedBpm-144)<1e-9 && x.status==='partial',mode+' 상한');
     }
     check(JSON.stringify(track)===before,'입력 보존');
     check(engine.plan(80,160,on).factor===2,'두 배');
     check(engine.plan(180,90,on).factor===.5,'절반');
-    check(engine.plan(90,160,on).rate===.9,'하한');
-    check(engine.plan(90,160,on).errorBpm===2,'부분 오차');
-    check(engine.plan(80,160,{enabled:true,factor:1}).rate===1.15,'정박 고정');
+    check(engine.plan(90,140,on).rate===.8,'하한');
+    check(Math.abs(engine.plan(90,140,on).errorBpm-4)<1e-9,'부분 오차');
+    check(engine.plan(80,160,{enabled:true,factor:1}).rate===1.20,'정박 고정');
     // 변경된 상·하한, 경계 안팎의 보정 상태를 고정된 기대값으로 확인한다.
-    check(engine.plan(100,115,on).status==='exact' && engine.plan(100,115,on).rate===1.15,'가속 경계');
-    check(engine.plan(100,116,on).rate===1.15 && engine.plan(100,116,on).status==='partial','가속 초과');
-    check(engine.plan(100,90,on).rate===.9 && engine.plan(100,90,on).status==='exact','감속 경계');
-    check(engine.plan(100,89,on).rate===.9 && engine.plan(100,89,on).status==='partial','감속 초과');
+    check(engine.plan(100,120,on).status==='exact' && engine.plan(100,120,on).rate===1.20,'가속 경계');
+    check(engine.plan(100,121,on).rate===1.20 && engine.plan(100,121,on).status==='partial','가속 초과');
+    check(engine.plan(100,80,on).rate===.8 && engine.plan(100,80,on).status==='exact','감속 경계');
+    check(engine.plan(110,80,{enabled:true,factor:1}).rate===.8 && engine.plan(110,80,{enabled:true,factor:1}).status==='partial','감속 초과');
     check(engine.plan(145,160,on).status==='exact' && Math.abs(engine.plan(145,160,on).rate-160/145)<1e-9,'가속 확장 신규 정확 보정');
-    check(engine.plan(180,160,on).status==='partial' && engine.plan(180,160,on).rate===.9,'감속 기존 제한 유지');
+    check(engine.plan(180,160,on).status==='exact' && Math.abs(engine.plan(180,160,on).rate-160/180)<1e-9,'감속 확장 신규 정확 보정');
     check(engine.plan(120,160).status==='off','기본 해제');
     check(engine.evaluate({},'C',160,on).status==='unavailable','누락');
     check(engine.plan(NaN,160,on).rate===1,'비정상 수치');
@@ -61,10 +61,10 @@ try {
                 let best=null;
                 for(const factor of [1,.5,2]){
                     const effective=bpm*factor;
-                    const achieved=Math.min(effective*1.15,Math.max(effective*.9,target));
+                    const achieved=Math.min(effective*1.20,Math.max(effective*.8,target));
                     const error=Math.abs(achieved-target);
                     const distance=Math.abs(Math.log(target/effective));
-                    const candidate={factor,rate:Math.max(.9,Math.min(1.15,target/effective)),
+                    const candidate={factor,rate:Math.max(.8,Math.min(1.20,target/effective)),
                         achievedBpm:achieved,status:Math.abs((target-achieved)/effective)<=1e-9?'exact':'partial',error,distance};
                     if(!best||error<best.error-1e-9||Math.abs(error-best.error)<=1e-9&&distance<best.distance)best=candidate;
                 }
@@ -81,7 +81,7 @@ try {
                     (x.factor!==expected.factor || Math.abs(x.rate-expected.rate)>1e-6 ||
                      Math.abs(x.achievedBpm-expected.achievedBpm)>1e-4)))bad++;
             }
-            panel.textContent=(bad?'FAIL':'PASS')+' · 160 BPM 배속 비교 (0.90~1.15배) '+total+'건, 불일치 '+bad+'건\n정확 보정 '+JSON.stringify(exact);
+            panel.textContent=(bad?'FAIL':'PASS')+' · 160 BPM 배속 비교 (0.80~1.20배) '+total+'건, 불일치 '+bad+'건\n정확 보정 '+JSON.stringify(exact);
         }catch(err){panel.textContent='FAIL · '+err.message}
     };
 }catch(err){output.textContent='FAIL · '+err.message}

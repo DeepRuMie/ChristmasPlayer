@@ -9,14 +9,14 @@
 <input type="file" id="file" aria-label="로컬 음원 선택" accept="audio/*">
 <audio id="music" controls preload="metadata"></audio>
 <div id="track">기기에서 음원을 선택하세요. 파일은 전송되지 않습니다.</div></header>
-<section><h2>목표 BPM으로 재생</h2><p>원곡 BPM은 직접 입력하세요. 감속은 최대 10%, 가속은 최대 15%까지 허용합니다.</p>
+<section><h2>목표 BPM으로 재생</h2><p>원곡 BPM은 직접 입력하세요. 감속은 최대 20%, 가속은 최대 20%까지 허용합니다.</p>
 <form id="form"><div class="form"><label>원곡 BPM<input type="number" min="30" max="300" step="any" required placeholder="예: 150" id="original"></label><label>목표 BPM<input type="number" min="80" max="220" step="any" required value="160" id="target"></label></div>
 <div class="line"><button class="primary">보정 적용</button><button type="button" id="reset">원속도 복귀</button></div></form>
 <output id="plan"></output>
 <div class="line"><strong id="rate"></strong><label><input id="pitch" type="checkbox" checked> 음정 유지</label></div>
-<input id="slider" aria-label="수동 배속" type="range" min="900" max="1150" step="1" value="1000">
+<input id="slider" aria-label="수동 배속" type="range" min="800" max="1200" step="1" value="1000">
 <div class="line" id="buttons"></div><p id="support"></p></section>
-<section><h2>440 Hz 음정 검사</h2><p>현재 음원을 일시정지하고 별도 재생기로 7단계 배속을 검사합니다. 0.85배는 비교 검사용입니다. 약 15초 동안 이 탭을 열어 두세요. 검사음은 스피커로 출력되지 않습니다.</p>
+<section><h2>440 Hz 음정 검사</h2><p>현재 음원을 일시정지하고 별도 재생기로 9단계 배속을 검사합니다. 약 20초 동안 이 탭을 열어 두세요. 검사음은 스피커로 출력되지 않습니다.</p>
 <div class="line"><button class="primary" id="run">검사 시작</button><button id="stop" disabled>중지</button></div>
 <output id="status" role="status">검사 대기 · 허용 오차 ±3 Hz</output>
 <table><thead><tr><th>배속</th><th>유지 (Hz)</th><th>해제 (Hz)</th><th>해제 기대값</th><th>판정</th></tr></thead><tbody id="rows"></tbody></table>

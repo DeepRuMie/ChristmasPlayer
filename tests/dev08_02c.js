@@ -2,9 +2,9 @@
 (() => {
  const $ = id => document.getElementById(id);
  const music = $('music'), slider = $('slider'), pitch = $('pitch');
- const testRates = [0.85,0.90,0.95,1,1.05,1.10,1.15];
+ const testRates = [0.80,0.85,0.90,0.95,1,1.05,1.10,1.15,1.20];
  const engine = typeof ChristmasBpmEngine === "undefined" ? null : ChristmasBpmEngine;
- const {minRate,maxRate} = engine?.limits ?? {minRate:0.90,maxRate:1.15};
+ const {minRate,maxRate} = engine?.limits ?? {minRate:0.80,maxRate:1.20};
  const rates = testRates.filter(rate=>rate>=minRate && rate<=maxRate);
  const key = ['preservesPitch','webkitPreservesPitch','mozPreservesPitch'].find(k => k in music);
  let url, speed = 1, busy = false, cancel = false;
@@ -36,7 +36,7 @@
    pitch.checked = false;
    pitch.disabled = $('run').disabled = true;
    $('support').textContent = '이 브라우저에서는 음정 유지 설정을 확인할 수 없습니다.';
- } else $('support').textContent = key+' 지원 · 감속 10%, 가속 15%까지 허용합니다.';
+ } else $('support').textContent = key+' 지원 · 감속 20%, 가속 20%까지 허용합니다.';
  $('file').onchange = () => {
    const f = $('file').files[0];
    if (!f) return;
@@ -140,7 +140,7 @@
        for(const v of [rate.toFixed(2),...values.map(x=>Number.isFinite(x)?x.toFixed(1):'미측정'),Math.round(440*rate),ok?'통과':'확인'])
          row.insertCell().textContent=v;
      }
-     status(passed+'/7 통과 · 허용 오차 ±3 Hz');
+     status(passed+'/'+testRates.length+' 통과 · 허용 오차 ±3 Hz');
    } catch(e) {status('미완료 · '+e.message);}
    finally {
      test.pause();

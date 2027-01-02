@@ -4,8 +4,8 @@ const ChristmasBpmEngine = (() => {
     const valid = x => Number.isFinite(x) && x >= 30 && x <= 300;
     const positive = x => Number.isFinite(x) && x > 0;
     const factors = [1, 0.5, 2];
-    // 청취 검증을 반영해 감속과 가속의 허용 범위를 분리한다.
-    const limits = Object.freeze({minRate: 0.90, maxRate: 1.15});
+    // 청취 검증을 반영해 감속과 가속의 허용 범위를 각각 20%로 설정한다.
+    const limits = Object.freeze({minRate: 0.80, maxRate: 1.20});
     const agrees = (a,b) => factors.some(k => Math.abs(a*k-b) <= b*0.08+1e-9);
 
     function analyze(track, mode, duration = track?.audio?.duration ?? track?.duration) {
