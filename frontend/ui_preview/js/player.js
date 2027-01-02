@@ -2864,8 +2864,12 @@ function bindOriginalTempo(view){
         }
         // 원곡 박자를 고정하여 목표값이 증가할 때 바늘 및 배속이 역전되지 않도록 한다.
         const rate=plannedRate(value);
+        // 배속 한계에 해당하는 끝 칸과 글자만 함께 강조한다.
+        if(rate<=engine.limits.minRate+1e-9)toggle.dataset.limit='low';
+        else if(rate>=engine.limits.maxRate-1e-9)toggle.dataset.limit='high';
+        else delete toggle.dataset.limit;
         const span=rate<1?1-engine.limits.minRate:engine.limits.maxRate-1;
-        $('tempoPointer').style.transform='rotate('+(-40+90*(rate-1)/span)+'deg)';
+        $('tempoPointer').style.transform='rotate('+(90*(rate-1)/span)+'deg)';
     }
     function commit(){
         clearTimeout(timer);timer=0;pending=false;
@@ -2882,7 +2886,8 @@ function bindOriginalTempo(view){
         }catch{
             audio.playbackRate=1;
             dial.title+=' · 원속도 유지';
-            $('tempoPointer').style.transform='rotate(-40deg)';
+            delete toggle.dataset.limit;
+            $('tempoPointer').style.transform='rotate(0deg)';
         }
     }
     function stopMotion(){
@@ -2907,7 +2912,8 @@ function bindOriginalTempo(view){
         active=open;
         if(!open){
             shown=null;
-            $('tempoPointer').style.transform='rotate(-40deg)';
+            delete toggle.dataset.limit;
+            $('tempoPointer').style.transform='rotate(0deg)';
             if(s?.mode==='C'&&s.tempoManaged){
                 s.audio.playbackRate=1;s.tempoManaged=false;
             }
