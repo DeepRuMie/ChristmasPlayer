@@ -2829,11 +2829,19 @@ const highlightHandoffMin=(plan,nextRange)=>Math.max(plan.inStart,nextRange.star
 function bindOriginalTempo(view){
     const dock=$('tempoDock'),toggle=$('tempoSwitch'),dial=$('tempoDial');
     if(!dock||typeof ChristmasBpmEngine==='undefined')return;
-    const info=dock.parentElement,engine=ChristmasBpmEngine,source=$('tempoDetail');
+    const info=dock.parentElement,engine=ChristmasBpmEngine,source=$('tempoDetail'),sourceButton=$('tempoSource');
     const reduce=matchMedia('(prefers-reduced-motion: reduce)');
-    const clamp=n=>Math.min(220,Math.max(80,Math.round(n)));
+    let minTarget=80,maxTarget=220;
+    const clamp=n=>Math.min(maxTarget,Math.max(minTarget,Math.round(n)));
     let enabled=false,active=false,target=null,reference=null,session,track;
     let shown=null,drag=null,frame=0,coast=0,timer=0,pending=false,sum=0,last=0;
+    // 원곡으로 복귀할 때 화면의 반올림된 값과 실제 원속도가 일치하도록 한다.
+    function plannedRate(value){
+        if(!reference||value===Math.round(reference))return 1;
+        if(value>=80&&value<=220)return engine.plan(reference,value,{enabled:true,factor:1}).rate;
+        // 80 미만 또는 220 초과 원곡으로의 복귀에도 기존 배속 한계를 지킨다.
+        return Math.max(engine.limits.minRate,Math.min(engine.limits.maxRate,value/reference));
+    }
     function paint(){
         frame=0;
         if(!active)return;
@@ -2841,9 +2849,9 @@ function bindOriginalTempo(view){
         if(shown!==value){
             const direction=Math.sign(value-shown);
             const reel=$('tempoReel');
-            $('tempoAbove').textContent=value<220?value+1:'';
+            $('tempoAbove').textContent=value<maxTarget?value+1:'';
             $('tempoNumber').textContent=value;
-            $('tempoBelow').textContent=value>80?value-1:'';
+            $('tempoBelow').textContent=value>minTarget?value-1:'';
             reel.getAnimations?.().forEach(a=>a.cancel());
             if(shown!==null&&!reduce.matches&&reel.animate){
                 reel.animate([{transform:'translateY('+-direction*33.333+'%)'},{transform:'translateY(0)'}],
@@ -2855,7 +2863,7 @@ function bindOriginalTempo(view){
             dial.title='목표 '+value+' BPM · 휠 또는 위아래 드래그';
         }
         // 원곡 박자를 고정하여 목표값이 증가할 때 바늘 및 배속이 역전되지 않도록 한다.
-        const rate=engine.plan(reference,value,{enabled:true,factor:1}).rate;
+        const rate=plannedRate(value);
         const span=rate<1?1-engine.limits.minRate:engine.limits.maxRate-1;
         $('tempoPointer').style.transform='rotate('+(-40+90*(rate-1)/span)+'deg)';
     }
@@ -2864,7 +2872,7 @@ function bindOriginalTempo(view){
         if(!active||!session||session!==view.session||session.mode!=='C'||session.terminal||session.audio.ended)return;
         const audio=session.audio;
         const key=['preservesPitch','webkitPreservesPitch','mozPreservesPitch'].find(k=>k in audio);
-        const rate=engine.plan(reference,target??160,{enabled:true,factor:1}).rate;
+        const rate=plannedRate(target??160);
         try{
             if(!key)throw Error();
             if(!audio[key])audio[key]=true;
@@ -2889,9 +2897,10 @@ function bindOriginalTempo(view){
         dock.hidden=!visible;
         info.classList.toggle('tempoVisible',visible);
         info.classList.toggle('tempoOpen',open);
-        dial.hidden=$('tempoSource').hidden=!open;
+        dial.hidden=sourceButton.hidden=!open;
         toggle.setAttribute('aria-pressed',String(open));
         if(!open||changed){
+            $('tempoReel').getAnimations?.().forEach(a=>a.cancel());
             stopMotion();cancelAnimationFrame(frame);frame=0;pending=false;sum=0;
         }
         const opening=open&&!active;
@@ -2907,9 +2916,18 @@ function bindOriginalTempo(view){
         if(!changed&&!opening)return;
         session=s;track=t;
         reference=t?engine.analyze(t,'C',s?.audio.duration??t.audio?.duration).referenceBpm:null;
+        // 기본 조절 범위는 80~220이다. 예외 원곡과 이미 설정한 목표는 범위에 포함한다.
+        const original=reference?Math.round(reference):null;
+        minTarget=Math.min(80,original??80,target??80);
+        maxTarget=Math.max(220,original??220,target??220);
+        dial.setAttribute('aria-valuemin',minTarget);
+        dial.setAttribute('aria-valuemax',maxTarget);
         if(target===null&&reference&&(!s||s.mode==='C'))target=clamp(reference);
-        source.textContent=reference?Math.round(reference):'—';
-        $('tempoSource').title=reference?'원곡 '+source.textContent+' BPM':'원곡 BPM 분석 없음';
+        source.textContent=original??'—';
+        sourceButton.disabled=!reference;
+        sourceButton.title=reference?'원곡 '+original+' BPM으로 복귀':'원곡 BPM 분석 없음';
+        sourceButton.setAttribute('aria-label',sourceButton.title);
+        shown=null;
         paint();commit();
     }
     view.syncTempo=sync;
@@ -2924,6 +2942,27 @@ function bindOriginalTempo(view){
         clearTimeout(timer);
         if(pending)timer=setTimeout(commit,130);
     }
+    // 원곡 수치를 누르면 이동 거리에 맞춰 다이얼을 돌린 뒤 실제 배속은 한 번만 적용한다.
+    sourceButton.onclick=()=>{
+        if(!active||!reference)return;
+        stopMotion();
+        const from=target??160,to=clamp(reference),distance=to-from;
+        if(!distance||reduce.matches){
+            if(distance){step(distance);cancelAnimationFrame(frame);paint()}
+            commit();return;
+        }
+        const duration=Math.min(620,Math.max(320,180+Math.abs(distance)*8));
+        let start=null;
+        function rewind(now){
+            if(start===null)start=now;
+            const t=Math.min(1,Math.max(0,(now-start)/duration));
+            const next=Math.round(from+distance*(2*t-t*t));
+            if(next!==target)step(next-(target??160));
+            if(t<1)coast=requestAnimationFrame(rewind);
+            else{coast=0;cancelAnimationFrame(frame);paint();commit()}
+        }
+        coast=requestAnimationFrame(rewind);
+    };
     toggle.onclick=()=>{enabled=!enabled;sync()};
     dock.addEventListener('keydown',e=>{
         if(e.key===' ')e.stopPropagation();
